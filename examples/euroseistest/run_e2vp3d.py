@@ -479,7 +479,8 @@ def jmap(args):
     """J of the bedrock map of --bedrock, sediments and rock as at the start of --param interface (x = 0): one forward
     per source, no gradient; jmap_<tag>.json."""
     args.param = "interface"
-    tag = f"f{args.fmax:g}_bedrock-{args.bedrock}" + ("" if args.nprocs == 4 else f"_n{args.nprocs}")
+    tag = (f"f{args.fmax:g}_bedrock-{args.bedrock}" + ("" if args.nsources == 3 else f"_s{args.nsources}")
+           + ("" if args.nprocs == 4 else f"_n{args.nprocs}"))
     pb, _, _ = make_problem(args, f"{ROOT}/jmap_{tag}")
     J = pb.evaluate(np.zeros(pb.size), "x0", grad=False)[0]
     print(f"jmap_{tag}: J = {J:.6e}")
