@@ -18,6 +18,7 @@
     python run_e2vp3d.py jmap --fmax 0.75 --bedrock f1_t24_truth   # J of that map
     python run_e2vp3d.py bedmap --bedrock f1_t24 --truth --knots --fmax 0.75 --tag f1_t24_truthpw   # and the best knots
     python run_e2vp3d.py jswap --fmax 0.5 --swap vp   # J of the true model with one fixed part of --param interface
+    python run_e2vp3d.py campaign --param interface --bedrocks f1_t24 f1_t24_mean --pmls 2,10 3,10 4,10   # PMLs x starts, a vote
 
 forward: one simulation, traces and timing saved in forward_f<fmax>[_t<time>][_flat][_rock].npz. site: ratio of the
 mean horizontal amplitude spectra of the basin to those of the rock reference at each station, and the
@@ -51,6 +52,7 @@ inverted maps.
 files (forward_f2_t24_n160.npz), and of the inversion's data and work directories.
 """
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -321,12 +323,28 @@ def observed(args, work):
     return cfg, basin, problem.observed(data, Runner(data), data.workdir, lam_t, mu_t, rho, pml="follow"), (lam_t, mu_t, rho)
 
 
+def resample(u, dt, dt_out, nt_out):
+    """Traces u (..., nt, 3) of step dt on the nt_out steps of dt_out (data of a finer simulation for the time grid
+    of a problem), linear in time, sample k at (k + 1) dt (sem_io.read_traces). At 0.5 Hz from 7 to 5 GLL its
+    relative error is 1.2e-4 against a band-limited interpolation, 1e-2 to 1e-1 times the mesh and PML effects."""
+    t, t_out = (np.arange(u.shape[-2]) + 1) * dt, (np.arange(nt_out) + 1) * dt_out
+    assert t_out[-1] <= t[-1] + dt, (t_out[-1], t[-1])
+    flat = u.reshape(-1, *u.shape[-2:])
+    out = np.stack([np.stack([np.interp(t_out, t, tr[:, c]) for c in range(tr.shape[1])], -1) for tr in flat])
+    return out.reshape(*u.shape[:-2], nt_out, u.shape[-1])
+
+
 def make_problem(args, work):
     cfg, basin, dobs, (lam_t, mu_t, rho) = observed(args, work)
-    lam0, mu0, _ = start_model(cfg, basin, f"{ROOT}/bedrock_{args.bedrock}.npz" if args.bedrock else None)
+    return build_problem(args, cfg, basin, dobs, rho, args.bedrock), (lam_t, mu_t), basin
+
+
+def build_problem(args, cfg, basin, dobs, rho, bedrock):
+    """The Problem of --param on cfg and the data dobs, from the start of the map bedrock_<bedrock>.npz (or the 1-D start)."""
+    lam0, mu0, _ = start_model(cfg, basin, f"{ROOT}/bedrock_{bedrock}.npz" if bedrock else None)
     if args.param.startswith("interface"):
-        assert args.bedrock, "--param interface moves the bedrock map of --bedrock"
-        b = np.load(f"{ROOT}/bedrock_{args.bedrock}.npz")
+        assert bedrock, "--param interface moves the bedrock map of --bedrock"
+        b = np.load(f"{ROOT}/bedrock_{bedrock}.npz")
         up, down, depth = layers(cfg, basin, b)
         prof = None
         if args.param == "interface-v0g":
@@ -334,12 +352,10 @@ def make_problem(args, work):
             prof = (sediment_profile(cfg, basin, args.param), (float(b["v0"]), float(b["g"])), PSCALE)
         elif args.param == "interface-pw":
             prof = (sediment_profile(cfg, basin, args.param), knots(b), (PWSCALE,) * len(ZK))
-        pb = problem.InterfaceProblem(cfg, Runner(cfg), dobs, (b["x"], b["y"]), b["h"], up, down, depth, rho, (lam0, mu0),
-                                      width=cfg.grid.hs[2] / 2, scale=HSCALE, hmax=500., pml="follow", profile=prof)
-        return pb, (lam_t, mu_t), basin
-    pb = problem.Problem(cfg, Runner(cfg), dobs, lam0, mu0, rho, param=args.param, pml="follow", zstep=ZSTEP,
-                         active=("b",) if args.param == "vs" else ("a", "b"))
-    return pb, (lam_t, mu_t), basin
+        return problem.InterfaceProblem(cfg, Runner(cfg), dobs, (b["x"], b["y"]), b["h"], up, down, depth, rho, (lam0, mu0),
+                                        width=cfg.grid.hs[2] / 2, scale=HSCALE, hmax=500., pml="follow", profile=prof)
+    return problem.Problem(cfg, Runner(cfg), dobs, lam0, mu0, rho, param=args.param, pml="follow", zstep=ZSTEP,
+                           active=("b",) if args.param == "vs" else ("a", "b"))
 
 
 def gradcheck(args):
@@ -536,9 +552,60 @@ def jswap(args):
         json.dump(dict(J=float(J), fmax=args.fmax, swap=args.swap, nsources=args.nsources, rms=rms), f, indent=1)
 
 
+def run_campaign(args):
+    """Inversions of --param from each start map of --bedrocks with each PML configuration of --pmls (npml,apow), as
+    one task graph (semfwi.campaign), then a vote: the misfit of their last traces on --heldout surface stations, zero
+    weight in the inversions. The data are those of the true model with PMLs of --data-npml elements and --data-ngll
+    GLL points (more precise than every member, so that no member shares their PML or mesh error), simulated once and
+    resampled on the time grid of each member. Nothing of the true model is used beyond the data: a member is judged
+    by J, the vote and the cost only. campaign_<tag>.json, and the last x of each member in campaign_<tag>/."""
+    from semfwi import campaign
+    pmls = [tuple(float(v) for v in s.split(",")) for s in args.pmls]
+    tag = (f"f{args.fmax:g}_s{args.nsources}_{args.param}_" + "+".join(args.bedrocks) + "_pml"
+           + "+".join(f"{n:g}-{a:g}" for n, a in pmls) + f"_h{args.heldout}")
+    work = f"{ROOT}/campaign_{tag}"
+    data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}_npml{args.data_npml}_g{args.data_ngll}", NPZ,
+                                  fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, npml=args.data_npml, ngll=args.data_ngll)
+    lam_t, mu_t, rho = true_model(data, basin)
+    dref = problem.observed(data, Runner(data), data.workdir, lam_t, mu_t, rho, pml="follow")
+    nsurf = len(data.stations) - 3  # the surface grid, then the vertical array (always in the inversions)
+    w = np.ones((len(data.stations), 3))
+    w[np.round(np.linspace(0, nsurf - 1, args.heldout)).astype(int)] = 0.
+    members = {}
+    for npml, apow in pmls:
+        cfg, basin = e2vp2.config_3d(f"{work}/pml{npml:g}-{apow:g}", NPZ, fmax=args.fmax, nsources=args.nsources,
+                                     nprocs=args.nprocs, npml=int(npml))
+        cfg = dataclasses.replace(cfg, pml_apow=apow, weights=w.tolist())
+        dobs = resample(dref, data.dt, cfg.dt, cfg.nt)
+        for b in args.bedrocks:
+            members[f"pml{npml:g}-{apow:g}_{b}"] = build_problem(args, cfg, basin, dobs, rho, b)
+    if args.graph == "armonik":
+        from semfwi.armonik_graph import ArmoniKGraph
+        g = ArmoniKGraph()
+    else:
+        g = campaign.LocalGraph(f"{work}/scratch", workers=1)
+    try:
+        c = campaign.Campaign(g)
+        for name, pb in members.items():
+            c.add_member(name, pb, np.zeros(pb.size), dict(niter=args.iters, step0=0.05))
+        vote = c.add_vote(next(iter(members.values())), 1. - w)
+        g.wait([*c.members.values(), vote])
+        out = dict(vote=json.loads(g.get(vote)), heldout=np.nonzero(w[:, 0] == 0)[0].tolist(), members={})
+        for name in c.members:
+            r = c.result(name)
+            np.save(f"{work}/{name}_x.npy", r["x"])
+            out["members"][name] = dict(status=r["status"], history=r["history"])
+            print(name, r["status"], " ".join(f"it{h['it']} J={h['J']:.4e} a={h['alpha']:.3g} t={h['trials']}" for h in r["history"]))
+        print("vote", out["vote"])
+        with open(f"{ROOT}/campaign_{tag}.json", "w") as f:
+            json.dump(out, f, indent=1)
+    finally:
+        g.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("prepare", "forward", "site", "bedrock", "gradcheck", "invert", "psf", "bedmap", "jmap", "jswap"))
+    ap.add_argument("what", choices=("prepare", "forward", "site", "bedrock", "gradcheck", "invert", "psf", "bedmap", "jmap", "jswap", "campaign"))
     ap.add_argument("--fmax", type=float, default=0.5)
     ap.add_argument("--flat", action="store_true", help="forward: flat free surface")
     ap.add_argument("--rock", action="store_true", help="forward: sediments replaced by rock")
@@ -567,13 +634,19 @@ def main():
     ap.add_argument("--force", type=float, nargs=2, default=None, help="forward: a vertical surface force at x y instead of the earthquake")
     ap.add_argument("--start", action="store_true", help="forward: the start model (start_model) instead of the true one")
     ap.add_argument("--nsed", type=int, default=None, help="forward: elements across the sediment box (e2vp2.config_3d)")
+    ap.add_argument("--bedrocks", nargs="+", metavar="TAG", help="campaign: the start maps, bedrock_TAG.npz")
+    ap.add_argument("--pmls", nargs="+", default=["2,10"], metavar="NPML,APOW", help="campaign: the PML configurations")
+    ap.add_argument("--heldout", type=int, default=12, help="campaign: surface stations of the vote, out of the inversions")
+    ap.add_argument("--data-npml", type=int, default=4, help="campaign: PML elements of the data")
+    ap.add_argument("--data-ngll", type=int, default=7, help="campaign: GLL points of the data")
+    ap.add_argument("--graph", choices=("local", "armonik"), default="local", help="campaign: where the task graph runs")
     ap.add_argument("--ngll", type=int, default=5, help="forward: GLL points per direction of each element")
     args = ap.parse_args()
     os.makedirs(ROOT, exist_ok=True)
     if args.what == "prepare":
         e2vp2.prepare(NPZ)
     else:
-        {"forward": forward, "site": site, "bedrock": bedrock, "gradcheck": gradcheck, "invert": invert, "psf": psf, "bedmap": bedmap, "jmap": jmap, "jswap": jswap}[args.what](args)
+        {"forward": forward, "site": site, "bedrock": bedrock, "gradcheck": gradcheck, "invert": invert, "psf": psf, "bedmap": bedmap, "jmap": jmap, "jswap": jswap, "campaign": run_campaign}[args.what](args)
 
 
 if __name__ == "__main__":

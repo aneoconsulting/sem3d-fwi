@@ -109,3 +109,19 @@ def test_profile_basis():
     assert np.allclose(k @ phi, 300. + 1.25 * depth)
     assert np.allclose(np.array([300., 1.25]) @ r.profile_basis(depth, "interface-v0g"), 300. + 1.25 * depth)
     assert np.array_equal(r.knots(dict(zk=np.array(r.ZK), vsk=p)), p)
+
+
+def test_resample():
+    """run_e2vp3d.resample: a band-limited signal from one time step to another (sample k at (k + 1) dt), unchanged
+    on its own grid."""
+    import run_e2vp3d as r
+    dt, dt_out = 1.703e-3, 3.465e-3
+    t = (np.arange(7044) + 1) * dt
+    u = np.stack([np.sin(2 * np.pi * 0.4 * t + p) for p in (0., 1., 2.)], -1)[None, None]  # (1, 1, nt, 3)
+    out = r.resample(u, dt, dt_out, 3462)
+    t_out = (np.arange(3462) + 1) * dt_out
+    assert out.shape == (1, 1, 3462, 3)
+    assert np.abs(out[0, 0] - np.stack([np.sin(2 * np.pi * 0.4 * t_out + p) for p in (0., 1., 2.)], -1)).max() < 1e-5
+    assert np.array_equal(r.resample(u, dt, dt, 7044), u)
+    with pytest.raises(AssertionError):
+        r.resample(u, dt, dt_out, 3500)
