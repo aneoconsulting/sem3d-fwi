@@ -984,6 +984,9 @@ def test_hex8_grid_mesh(tmp_path):
     lines = (tmp_path / "material.input").read_text().splitlines()
     assert lines[0] == "36" and lines[1].startswith("S ") and lines[4].startswith("P ")
     assert lines[37] == "# PML properties" and len(lines) == 39 + 33
+    assert all(l.startswith("2 10. ") for l in lines[39:])  # the profile of the on-the-fly mesher
+    hexmesh.write(tmp_path, dataclasses.replace(cfg, pml_npow=3, pml_apow=12.5), nodes, elems, mats, table)
+    assert all(l.startswith("3 12.5 ") for l in (tmp_path / "material.input").read_text().splitlines()[39:])
     assert (tmp_path / "mesh.input").read_text() == "1\n4\n1\nmesh.h5\n"
     with h5py.File(tmp_path / "mesh.h5") as f:
         assert f["Sem3D/Hexa8"].shape == elems.shape and np.array_equal(f["Sem3D/Mat"][:], mats)

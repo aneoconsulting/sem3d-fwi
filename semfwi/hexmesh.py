@@ -8,9 +8,6 @@ import functools
 import h5py
 import numpy as np
 
-# PML damping profile written by the on-the-fly mesher (npow, Apow)
-PML_PROFILE = "2 10."
-
 
 def grid_mesh(cfg):
     """Nodes (npoints x 3), elements (nelem x 8), material per element and material table of the
@@ -144,12 +141,12 @@ def write(d, cfg, nodes, elems, mats, table):
         f["Sem3D/Mat"] = mats.astype(np.int32)
     props = cfg.layer_props or [None] * len(cfg.layer_list)
     lines = [f"{len(table)}"]
-    pml = []
+    pml, profile = [], "%d %s" % (cfg.pml_npow, np.format_float_positional(cfg.pml_apow))  # "2 10." by default
     for typ, l, p in table:
         lam, mu, rho = props[l] or (cfg.lam0, cfg.mu0, cfg.rho0)
         lines.append("%c %f %f %f %f %f" % (typ, np.sqrt((lam + 2 * mu) / rho), np.sqrt(mu / rho), rho, 0., 0.))
         if typ == "P":
-            pml.append(f"{PML_PROFILE} " + " ".join("%8.1f" % v for v in p) + " %2d" % l)
+            pml.append(f"{profile} " + " ".join("%8.1f" % v for v in p) + " %2d" % l)
     lines += ["# PML properties", "# npow,Apow,posX,widthX,posY,widthY,posZ,widthZ,mat"] + pml
     with open(f"{d}/material.input", "w") as f:
         f.write("\n".join(lines) + "\n")
