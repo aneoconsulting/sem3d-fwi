@@ -4,6 +4,8 @@
     python run_e2vp3d.py forward [--fmax 0.5] [--flat]   # true model, the archive's earthquake
     python run_e2vp3d.py forward --rock           # reference: the sediments replaced by rock
     python run_e2vp3d.py forward --pml copy --npml 4   # PMLs extending the model files, or thicker (_pmlcopy, _npml4)
+    python run_e2vp3d.py forward --refine 2 | --ngll 7 [--nsed 3] | --pml-apow 20   # mesh convergence, PML damping (_r2, _g7_e3, _apow20)
+    python run_e2vp3d.py forward --force 0 -1000 [--start]   # a vertical surface force instead of the earthquake, the start model
     python run_e2vp3d.py site [--fmax 0.5]        # basin response from forward, against the 1-D column
     python run_e2vp3d.py bedrock --fmax 1 --time 24   # sediment thickness from H/V and the vertical array of that forward
     python run_e2vp3d.py gradcheck [--fmax 0.5]   # adjoint gradient against finite differences, (K, G)
@@ -59,7 +61,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2vp  # noqa: E402
 import e2vp2  # noqa: E402
-from semfwi import inversion, problem  # noqa: E402
+from semfwi import inversion, problem, sem_io  # noqa: E402
 from semfwi.config import RUNS_DIR  # noqa: E402
 from semfwi.runner import Runner  # noqa: E402
 
@@ -241,10 +243,19 @@ def base_tag(args):
 
 def forward(args):
     tag = (base_tag(args) + ("_flat" if args.flat else "") + ("_rock" if args.rock else "")
-           + ("" if args.pml == "follow" else f"_pml{args.pml}") + ("" if args.npml == 2 else f"_npml{args.npml}"))
+           + ("" if args.pml == "follow" else f"_pml{args.pml}") + ("" if args.npml == 2 else f"_npml{args.npml}")
+           + ("" if args.refine == 1 else f"_r{args.refine}") + ("" if args.ngll == 5 else f"_g{args.ngll}")
+           + ("" if args.nsed is None else f"_e{args.nsed}")
+           + ("" if args.pml_apow == 10. else f"_apow{args.pml_apow:g}")
+           + ("" if args.force is None else "_force%g,%g" % tuple(args.force)) + ("_start" if args.start else ""))
     cfg, basin = e2vp2.config_3d(f"{ROOT}/forward_{tag}", NPZ, fmax=args.fmax, sim_time=args.time, relief=not args.flat,
-                                 nprocs=args.nprocs, npml=args.npml)
-    lam, mu, rho = true_model(cfg, basin, rock=args.rock)
+                                 nprocs=args.nprocs, npml=args.npml, refine=args.refine, ngll=args.ngll, nsed=args.nsed)
+    if args.force:  # one vertical force (I1) 10 m below the surface instead of the earthquake
+        x, y = args.force
+        cfg.sources = [sem_io.FileSource((x, y, float(basin.mesh_surface(x, y)) - 10.), *e2vp.time_function("I1", args.fmax),
+                                         direction=(0., 0., 1.))]
+    cfg.pml_apow = args.pml_apow
+    lam, mu, rho = start_model(cfg, basin) if args.start else true_model(cfg, basin, rock=args.rock)
     t = time.time()
     u = problem.observed(cfg, Runner(cfg), cfg.workdir, lam, mu, rho, pml=args.pml)[0]
     el = time.time() - t
@@ -550,6 +561,13 @@ def main():
     ap.add_argument("--pml", choices=("follow", "copy"), default="follow",
                     help="forward: PMLs of the sediment layers, mean of their layer or extension of the model files")
     ap.add_argument("--npml", type=int, default=2, help="forward: layers of PML elements")
+    ap.add_argument("--refine", type=int, default=1,
+                    help="forward: elements refine times smaller, source and model files of --fmax (mesh convergence)")
+    ap.add_argument("--pml-apow", type=float, default=10., help="forward: Apow of the PML damping (Config.pml_apow)")
+    ap.add_argument("--force", type=float, nargs=2, default=None, help="forward: a vertical surface force at x y instead of the earthquake")
+    ap.add_argument("--start", action="store_true", help="forward: the start model (start_model) instead of the true one")
+    ap.add_argument("--nsed", type=int, default=None, help="forward: elements across the sediment box (e2vp2.config_3d)")
+    ap.add_argument("--ngll", type=int, default=5, help="forward: GLL points per direction of each element")
     args = ap.parse_args()
     os.makedirs(ROOT, exist_ok=True)
     if args.what == "prepare":

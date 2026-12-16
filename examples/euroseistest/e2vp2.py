@@ -137,7 +137,7 @@ EXTRA_SOURCES = [(-1500., 1200., -3000., 200.), (1600., -1000., -2500., 320.), (
 
 
 def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, station_step=500.,
-              nsources=1, nprocs=4, grid_h=None, relief=True, npml=2):
+              nsources=1, nprocs=4, grid_h=None, relief=True, npml=2, refine=1, ngll=5, nsed=None):
     """Box of 2 half around the epicentre, from the meshed surface down to the elevation z0 - depth.
     Elements of h = 125 m / fmax horizontally (about one S wavelength at the surface, at the slowest Vs of the sediments);
     vertically max(4, 500 m / h) elements of h over the sediments (the model files, at least 500 m below the flat
@@ -150,14 +150,19 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
     Stations every station_step on the surface, plus the vertical array of the archive (0, 10, 100, 1000 m
     below the epicentre). Source: the archive's earthquake (position, mechanism, Mw), with the analytic I2
     time function of e2vp (its stf.asc has an unknown unit), which peaks at 3 / fmax s: sim_time defaults
-    to 3 / fmax + 6 s (S waves at the surface about 2 s after the origin, then the basin response)."""
+    to 3 / fmax + 6 s (S waves at the surface about 2 s after the origin, then the basin response).
+    refine: elements refine times smaller in every direction, the source, the model files and the box of the
+    sediment elements those of fmax (mesh convergence); ngll: GLL points per direction of each element;
+    nsed: elements across the box of the sediment elements (default its 4 refine at 0.5 Hz), h = that box / nsed
+    (larger elements for ngll > 5 at the same model files)."""
     basin = Basin(npz, half, relief=relief)
     topo = os.path.join(workdir, "topography.npz")
     os.makedirs(workdir, exist_ok=True)
     basin.write_topography(topo)
-    h = 125. / fmax
-    n_top = max(4, int(np.ceil(500. / h)))  # 4 h below 1 Hz, 500 m above
-    sed = n_top * h
+    h0 = 125. / fmax
+    sed = max(4, int(np.ceil(500. / h0))) * h0  # 4 h0 below 1 Hz, 500 m above
+    n_top = nsed or max(4, int(np.ceil(500. / h0))) * refine
+    h = sed / n_top
     crust = [l for l in basin.layers[2:]]
     zb = [float(l["bottom"].split()[1]) - basin.z0 for l in crust[:2]] + [-depth]  # bottoms (flat mesh z)
     layers, props, top = [(h, 1)] * n_top, [None] * n_top, -sed
@@ -166,17 +171,19 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
         layers.append((th, max(1, int(np.ceil(th / (4 * h))))))
         props.append(e2vp.lame(lay["vp"][0], lay["vs"][0], lay["rho"][0]))
         top = bottom
-    gh = grid_h or h / 2.5
-    hz = h / 10
+    gh = grid_h or h0 / 2.5
+    hz = h0 / 10
     zmax = float(np.load(topo)["z"].max())
     nz_below, nz_above = int(round(sed / hz)), int(np.ceil(zmax / hz)) + 1
     grid = Grid(xmin=(-half, -half, -sed), h=(gh, gh, hz),
                 n=(int(round(2 * half / gh)) + 1,) * 2 + (nz_below + nz_above + 1,))
-    # Courant: smallest GLL spacing (ngll = 5) 0.1727 h_vertical, largest Vp of the layer
+    # Courant: smallest GLL spacing (0.1727 h_vertical for ngll = 5), largest Vp of the layer
+    gll = np.sort(np.concatenate(([-1., 1.], np.polynomial.legendre.Legendre.basis(ngll - 1).deriv().roots())))
+    dx = round(float(np.diff(gll).min()) / 2, 4)  # 4 digits: the dt of ngll = 5 unchanged
     vmax = [max(l["vp"]) for l in basin.layers[:2]] + [l["vp"][0] for l in crust]
-    dts = [0.5 * 0.1727 * min(h, layers[0][0]) / max(vmax[2:3] + vmax[:2])]  # top layers: sediments or rock
+    dts = [0.5 * dx * min(h, layers[0][0]) / max(vmax[2:3] + vmax[:2])]  # top layers: sediments or rock
     for (th, n), v in zip(layers[n_top:], vmax[2:]):
-        dts.append(0.5 * 0.1727 * min(h, th / n) / v)
+        dts.append(0.5 * dx * min(h, th / n) / v)
     dt = min(dts)
     sim_time = sim_time or 3. / fmax + 6.
     period = max(1, int(round(0.02 / dt)))  # strains every ~0.02 s
@@ -189,7 +196,7 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
             for x, y, z, strike in [(0., 0., None, src["strike"])] + EXTRA_SOURCES[:nsources - 1]]
     xs = np.arange(-half + station_step, half - station_step + 1e-9, station_step)
     pts = [(a, b, 0.) for a in xs for b in xs] + [(0., 0., -d) for d in (10., 100., 1000.)]
-    cfg = Config(workdir=workdir, L=2 * half, x0=-half, depth=depth, h_elem=h, ngll=5, layers=layers,
+    cfg = Config(workdir=workdir, L=2 * half, x0=-half, depth=depth, h_elem=h, ngll=ngll, layers=layers,
                  layer_props=props, npml=npml, sim_time=nt * dt, dt=dt, courant=1.0, grid=grid,
                  stations=[], sources=srcs, nprocs=nprocs, workers=1, strain_period=period,
                  adjoint="points", mesh_hex8=True, topography=topo if relief else None, topo_depth=1500.)
