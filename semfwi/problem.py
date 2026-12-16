@@ -259,6 +259,12 @@ class Problem:
     def _write_model(self, d, lam, mu, rho):
         write_model(d, self.cfg, lam, mu, rho, self.pml)
 
+    def write_inputs(self, d, i, grad):
+        """input.spec, stations and source files of source i in d (they do not depend on the model)."""
+        src = self.cfg.sources[i]
+        sem_io.write_input(d, self.cfg, sem_io.materialize_sources(d, self.cfg, [src]), save_strain=grad,
+                           strain_mode=1 if self.cfg.kernels_in_sem else 0, strain_pml=self.pml in ("copy", "follow"))
+
     def evaluate(self, x, tag, grad=True):
         """J(x), traces u (nsrc, nsta, nt, 3) and grad J(x) (None if grad is false). The simulations
         of source i are in workdir/tag/s{i}/fwd and adj; its result is kept there (result.npz)
@@ -267,12 +273,11 @@ class Problem:
         model.check_bounds(lam, mu, rho)
         results = [None] * len(self.cfg.sources)
         jobs, keys = [], []
-        for i, src in enumerate(self.cfg.sources):
+        for i in range(len(self.cfg.sources)):
             d = self._dir(tag, i, "fwd")
             self.runner.prepare(d)
             self._write_model(d, lam, mu, rho)
-            sem_io.write_input(d, self.cfg, sem_io.materialize_sources(d, self.cfg, [src]), save_strain=grad,
-                              strain_mode=1 if self.cfg.kernels_in_sem else 0, strain_pml=self.pml in ("copy", "follow"))
+            self.write_inputs(d, i, grad)
             key = self._key(d, i, grad)
             results[i] = self._cached(tag, i, key)
             if results[i] is None:
@@ -284,6 +289,11 @@ class Problem:
             os.replace(fn + ".tmp.npz", fn)
             results[job.index] = r
         self.nsim += len(jobs) * (2 if grad else 1)
+        return self.combine(x, results, grad)
+
+    def combine(self, x, results, grad=True):
+        """J(x), traces u (nsrc, nsta, nt, 3) and grad J(x) (None if grad is false) from the results of
+        task.run_source of every source, in source order (evaluate, or the step tasks of semfwi.campaign)."""
         u = np.stack([r["u"] for r in results])
         J = misfit.cost(u, self.dobs, self.cfg.dt, self.cfg.weights)
         if not grad:
