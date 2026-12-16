@@ -1,8 +1,9 @@
 """semfwi ArmoniK worker: python -m semfwi.armonik_worker
 
 A task evaluates one source (task.run_source) in a temporary directory under SEMFWI_SCRATCH
-(default /tmp/semfwi); contract in armonik_io. The mesh, identical for all tasks of a case,
-is kept in SEMFWI_SCRATCH/mesh under the hash of its content.
+(default /tmp/semfwi); contract in armonik_io. A payload with a "kind" is a task of the graph of
+semfwi.campaign (eval, step, vote), run through armonik_graph.ArmoniKContext. The mesh, identical
+for all tasks of a case, is kept in SEMFWI_SCRATCH/mesh under the hash of its content.
 Variables: SEM3D_BIN (required), MPI_BIN, MPI_LIB, HDF5_LIB (see runner), LOG_LEVEL.
 """
 import hashlib
@@ -13,7 +14,7 @@ import shutil
 import tempfile
 from urllib.parse import urlparse
 
-from . import armonik_io, config, task
+from . import armonik_io, campaign, config, task
 from .runner import Runner
 
 # absolute: the mesh symlink is created from each task's forward directory
@@ -62,12 +63,27 @@ def _log_tail(workdir, n=20):
     return "\n".join(out)
 
 
+def _is_graph_task(payload):
+    try:
+        return "kind" in json.loads(payload)
+    except ValueError:
+        return False
+
+
 def process(task_handler):
     from armonik.common import Output
     logger = logging.getLogger("semfwi")
     if len(task_handler.expected_results) != 1:
         return Output(f"one output expected, {len(task_handler.expected_results)} received")
     os.makedirs(SCRATCH, exist_ok=True)
+    if _is_graph_task(task_handler.payload):  # a task of the graph of semfwi.campaign
+        from .armonik_graph import ArmoniKContext
+        try:
+            campaign.run_task(ArmoniKContext(task_handler, SCRATCH))
+        except Exception as e:
+            logger.warning(f"task {task_handler.task_id} failed: {e}")
+            return Output(f"{type(e).__name__}: {e}")
+        return Output()
     with tempfile.TemporaryDirectory(dir=SCRATCH) as w:
         try:
             out = compute(task_handler.payload, task_handler.data_dependencies, w)

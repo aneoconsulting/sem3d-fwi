@@ -66,7 +66,9 @@ case 3 of Fathi (J and gradient, 4 cores of a Graviton) takes 46 s instead of 15
 | `optim`    | L-BFGS two-loop recursion with a diagonal preconditioner |
 | `inversion`| the inversion loop of every driver: frequency stages, regularization (Tikhonov, TV), Armijo line search, checkpoint and restart |
 | `hessian`  | Hessian-vector products from two gradients, point-spread functions, low-rank Hessian |
-| `armonik_*`| ArmoniK backend (client), worker and the contract between them |
+| `linesearch`| the loop of `inversion` (one stage) as pure functions on a state, for a task graph |
+| `campaign` | several inversions and a vote as one task graph (eval, step, vote); `LocalGraph` |
+| `armonik_*`| ArmoniK backend (client), worker and the contract between them; `armonik_graph`: the task graph on ArmoniK |
 
 For each source, a gradient evaluation runs a forward simulation (traces and strains),
 then an adjoint simulation whose sources are the time-reversed residuals; the kernels are
@@ -149,6 +151,23 @@ In a script: `Problem(..., backend=ArmoniKBackend())`, then `backend.close()`, w
 the session. A failure of the forward simulation in a task is raised as `SimulationError`,
 with the end of `sem3d.log`; any other failure (adjoint, kernels, timeout) as `TaskError`,
 which the line search does not catch.
+
+### Several inversions as one task graph
+
+`semfwi.campaign` runs several inversions (members: start model, stations, sources...) and a vote
+as one graph of tasks: `eval` (one source, one model), `step` (the line search of `semfwi.linesearch`,
+which submits the next evaluations and the next step, ArmoniK subtasking) and `vote` (misfit of each
+member's last traces on given data, e.g. held-out stations). The mesh, the problem, the inputs and data of
+each source are sent once and shared by every task; the worker writes the model of each `eval` from x.
+`LocalGraph` runs the graph on the local machine, `armonik_graph.ArmoniKGraph` on ArmoniK (one partition
+by default; `ARMONIK_LIGHT_PARTITION` sends `step` and `vote` to another one).
+
+```
+python examples/synth/run_campaign.py [--graph local|armonik] [--members 2] [--niter 1] [--nsources 2]
+```
+
+`linesearch` reproduces `invert` with one stage, no regularization, no bias and the node scaling as
+preconditioner (`tests/test_campaign.py` checks it, iteration by iteration, on a toy problem).
 
 ## Tests
 
