@@ -52,9 +52,11 @@ inverted maps.
 files (forward_f2_t24_n160.npz), and of the inversion's data and work directories.
 """
 import argparse
+import copy
 import dataclasses
 import json
 import os
+import pickle
 import sys
 import time
 
@@ -579,6 +581,9 @@ def run_campaign(args):
     earthquake (source_weights). The data are those of the true model with PMLs of --data-npml elements and
     --data-ngll GLL points (more precise than every member, so that no member shares their PML or mesh error),
     simulated once and resampled on the time grid of each member; --hex27: the members on 27-node elements.
+    --elite: after --iters iterations the best fraction of the members (misfit of the inversions, not of the held-out
+    stations) go on for --more others, and the vote bears on them (Campaign.add_selection). --query: on which of the
+    synthetic earthquakes left out of --nsources (e2vp2.EXTRA_SOURCES) the last members disagree most.
     Nothing of the true model is used beyond the data: a member is judged by J, the vote and the cost only.
     campaign_<tag>.json, and the last x of each member in campaign_<tag>/."""
     from semfwi import campaign
@@ -588,7 +593,7 @@ def run_campaign(args):
     pname = {p: f"pml{p[0]:g}-{p[1]:g}" + ("" if p[2] == 1. else f"-g{p[2]:g}") for p in pmls}
     tag = (f"f{args.fmax:g}_s{args.nsources}{fname}_{args.param}_" + "+".join(args.bedrocks) + "_" + "+".join(pname.values())
            + ("_h27" if args.hex27 else "") + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
-           + f"_h{args.heldout}")
+           + f"_h{args.heldout}" + ("" if args.elite is None else f"_elite{args.elite:g}-{args.more}"))
     work = f"{ROOT}/campaign_{tag}"
     data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{fname}_npml{args.data_npml}_g{args.data_ngll}",
                                   NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, npml=args.data_npml,
@@ -618,15 +623,32 @@ def run_campaign(args):
         c = campaign.Campaign(g)
         for name, pb in members.items():
             c.add_member(name, pb, np.zeros(pb.size), dict(niter=args.iters, step0=0.05))
-        vote = c.add_vote(next(iter(members.values())), wvote)
-        g.wait([*c.members.values(), vote])
-        out = dict(vote=json.loads(g.get(vote)), heldout=np.nonzero(held[:, 0])[0].tolist(), members={})
-        for name in c.members:
-            r = c.result(name)
+        pb = next(iter(members.values()))
+        ids, summaries = dict(c.members), {}
+        if args.elite is not None:
+            summaries["selection"] = c.add_selection(pb, args.more, args.elite, w)
+            ids.update(c.members)
+        summaries["vote"] = c.add_vote(pb, wvote)
+        if args.query:
+            n = len(e2vp2.EXTRA_SOURCES) + 1
+            every, _ = e2vp2.config_3d(pb.cfg.workdir, NPZ, fmax=args.fmax, nsources=n, nprocs=args.nprocs, npml=pb.cfg.npml,
+                                       grid_kind=args.grid, top_split=args.top_split)
+            assert args.nsources < n, "no earthquake left to query"
+            cand = copy.copy(pb)
+            cand.cfg = dataclasses.replace(pb.cfg, sources=every.sources[args.nsources:])
+            summaries["query"] = c.add_query(cand)
+        g.wait([*ids.values(), *summaries.values()])
+        out = dict(**{k: json.loads(g.get(rid)) for k, rid in summaries.items()},
+                   heldout=np.nonzero(held[:, 0])[0].tolist(), members={})
+        for name, rid in ids.items():
+            r = pickle.loads(g.get(rid))
+            if name != r["member"]:
+                name = f"{r['member']}_{name}"
             np.save(f"{work}/{name}_x.npy", r["x"])
             out["members"][name] = dict(status=r["status"], history=r["history"])
             print(name, r["status"], " ".join(f"it{h['it']} J={h['J']:.4e} a={h['alpha']:.3g} t={h['trials']}" for h in r["history"]))
-        print("vote", out["vote"])
+        for k in summaries:
+            print(k, out[k])
         with open(f"{ROOT}/campaign_{tag}.json", "w") as f:
             json.dump(out, f, indent=1)
     finally:
@@ -673,6 +695,10 @@ def main():
     ap.add_argument("--heldout", type=int, default=12, help="campaign: surface stations of the vote, out of the inversions")
     ap.add_argument("--forces", nargs="*", default=[], metavar="X,Y", help="campaign: vertical surface forces after the earthquakes")
     ap.add_argument("--force-radius", type=float, default=750., help="campaign: stations within it out of the misfit of a force")
+    ap.add_argument("--elite", type=float, default=None, metavar="FRACTION",
+                    help="campaign: the best fraction of the members go on for --more iterations after --iters")
+    ap.add_argument("--more", type=int, default=3, help="campaign: iterations of the elite")
+    ap.add_argument("--query", action="store_true", help="campaign: query by committee on the earthquakes left out")
     ap.add_argument("--data-npml", type=int, default=4, help="campaign: PML elements of the data")
     ap.add_argument("--data-ngll", type=int, default=7, help="campaign: GLL points of the data")
     ap.add_argument("--graph", choices=("local", "armonik"), default="local", help="campaign: where the task graph runs")
