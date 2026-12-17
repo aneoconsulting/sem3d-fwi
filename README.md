@@ -159,11 +159,16 @@ as one graph of tasks: `eval` (one source, one model), `step` (the line search o
 which submits the next evaluations and the next step, ArmoniK subtasking) and `vote` (misfit of each
 member's last traces on given data, e.g. held-out stations). The mesh, the problem, the inputs and data of
 each source are sent once and shared by every task; the worker writes the model of each `eval` from x.
+Two more tasks serve many members: `select` (`Campaign.add_selection`) lets the best fraction of the members,
+by their misfit, go on for more iterations from their line-search state and stops the others, with the mean
+misfit of that fraction (CVaR); `query` (`Campaign.add_query`) is a query by committee: the last models are run on
+candidate sources, ranked by the spread of the traces between the members.
 `LocalGraph` runs the graph on the local machine, `armonik_graph.ArmoniKGraph` on ArmoniK (one partition
 by default; `ARMONIK_LIGHT_PARTITION` sends `step` and `vote` to another one).
 
 ```
 python examples/synth/run_campaign.py [--graph local|armonik] [--members 2] [--niter 1] [--nsources 2]
+                                      [--elite 0.5 --more 1] [--query]
 ```
 
 `linesearch` reproduces `invert` with one stage, no regularization, no bias and the node scaling as

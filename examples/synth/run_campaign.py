@@ -2,16 +2,20 @@
 different starting models, on the same stations, then a vote on stations held out of the inversions.
 
     python run_campaign.py [--graph local|armonik] [--members 2] [--niter 1] [--nsources 2] [--heldout 5]
+                           [--elite FRACTION --more 1] [--query]
 
 Member k starts from the homogeneous model with Vp and Vs changed by (k - (members - 1) / 2) * --spread
 (relative): the true model only builds the test case, as in run_synth. The last --heldout stations (of 25) get a zero
 weight in the inversions; the vote scores each member by the misfit of its last traces on them.
-With --graph armonik: ARMONIK_ENDPOINT, ARMONIK_PARTITION, and the semfwi worker image.
+--elite: after --niter iterations, the best fraction of the members (misfit of the inversions) go on for --more
+others, the vote bears on them. --query: query by committee, on which of the sources left out of --nsources the
+members disagree most. With --graph armonik: ARMONIK_ENDPOINT, ARMONIK_PARTITION, and the semfwi worker image.
 """
 import argparse
 import dataclasses
 import json
 import os
+import pickle
 
 import numpy as np
 from run_synth import make_config, true_model
@@ -31,9 +35,13 @@ def main():
     ap.add_argument("--heldout", type=int, default=5)
     ap.add_argument("--spread", type=float, default=0.03)
     ap.add_argument("--step0", type=float, default=0.05)
+    ap.add_argument("--elite", type=float, default=None, metavar="FRACTION")
+    ap.add_argument("--more", type=int, default=1)
+    ap.add_argument("--query", action="store_true")
     args = ap.parse_args()
 
     cfg = make_config(args.workdir)
+    others = cfg.sources[args.nsources:]
     cfg = dataclasses.replace(cfg, sources=cfg.sources[:args.nsources])
     nsta = len(cfg.stations)
     w = np.ones((nsta, 3))
@@ -56,16 +64,26 @@ def main():
         for k in range(args.members):
             x0 = np.full(pb.size, (k - (args.members - 1) / 2) * args.spread)
             c.add_member(f"m{k}", pb, x0, dict(niter=args.niter, step0=args.step0))
-        vote = c.add_vote(pb, 1. - w)
-        g.wait([*c.members.values(), vote])
-        for name in c.members:
-            r = c.result(name)
+        ids = dict(c.members)
+        out = {}
+        if args.elite is not None:
+            out["selection"] = c.add_selection(pb, args.more, args.elite, w)
+            ids.update(c.members)
+        out["vote"] = c.add_vote(pb, 1. - w)
+        if args.query:
+            cand = problem.Problem(dataclasses.replace(cfg, sources=others), Runner(cfg), None, *refs, param="vel")
+            out["query"] = c.add_query(cand)
+        g.wait([*ids.values(), *out.values()])
+        for name, rid in ids.items():
+            r = pickle.loads(g.get(rid))
+            name += "" if name == r["member"] else f" ({r['member']})"
             err = problem.model_errors(pb, r["x"], lam_t, mu_t)
             print(name, r["status"], " ".join(f"it{h['it']} J={h['J']:.4e} a={h['alpha']:.3g} t={h['trials']}"
                                               for h in r["history"]), {k: round(v, 3) for k, v in err.items()})
             for line in r["log"]:
                 print("   ", line)
-        print("vote", json.loads(g.get(vote)))
+        for k, rid in out.items():
+            print(k, json.loads(g.get(rid)))
     finally:
         g.close()
 

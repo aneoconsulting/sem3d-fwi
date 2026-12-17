@@ -1,5 +1,6 @@
 """The task graph of semfwi.campaign against semfwi.inversion.invert, on a toy problem (no SEM3D):
 same iterations (J, step, number of trials) and same model, with and without failed simulations."""
+import json
 import os
 import pickle
 from types import SimpleNamespace
@@ -73,6 +74,8 @@ def toy_eval(ctx):
         r = pb.source(x, p["source"])
     except SimulationError as e:
         r = dict(error=np.array(str(e)))
+    if not p["grad"] and "u" in r:  # the traces of a query as those of a simulation, (nsta, nt, 3)
+        r = dict(u=np.repeat(r["u"][:, None, None], 3, axis=2))
     ctx.send({ctx.outputs[0]: armonik_io.encode_result(r)})
 
 
@@ -132,3 +135,71 @@ def test_failed_task_aborts_dependents(tmp_path):
     out = c.add_member("m0", pb, np.zeros(pb.n), dict(niter=2))
     with pytest.raises(campaign.TaskFailed, match="aborted"):
         g.wait([out])
+
+
+def test_cvar():
+    v = [4., 1., 3., 2.]
+    assert campaign.cvar(v, 0.5) == 1.5 and campaign.cvar(v, 1.) == 2.5
+    assert np.isclose(campaign.cvar(v, 0.375), (1. + 0.5 * 2.) / 1.5)
+    assert [campaign.elite_size(f, 4) for f in (0.1, 0.25, 0.5, 0.6, 1.)] == [1, 1, 2, 3, 4]
+
+
+def test_selection_continues_the_elite(tmp_path):
+    """The best half goes on from its line-search state: the iterations of an inversion asked for at once; a second
+    round and the vote bear on the elite, a member whose line search had failed stays as it is."""
+    pb = Toy(str(tmp_path / "w"), fail=3.)
+    x0s = [np.full(pb.n, v) for v in (0., 0.5, -0.3, 1.2)]
+    opts = dict(niter=2, m=5, step0=0.5)
+    g = campaign.LocalGraph(str(tmp_path / "scratch"), workers=3, kinds=KINDS)
+    c = campaign.Campaign(g)
+    first = [c.add_member(f"m{k}", pb, x0, opts) for k, x0 in enumerate(x0s)]
+    s1 = c.add_selection(pb, 2, 0.5)
+    elite1 = list(c.members.values())
+    s2 = c.add_selection(pb, 20, 0.5)
+    vote = c.add_vote(pb)
+    g.wait([*first, s1, *elite1, s2, *c.members.values(), vote])
+    s1, s2 = json.loads(g.get(s1)), json.loads(g.get(s2))
+    assert s1["elite"] == s1["ranking"][:2] and len(s2["scores"]) == 2 and set(s2["scores"]) == set(s1["elite"])
+    assert np.isclose(s1["cvar"], np.mean([s1["scores"][m] for m in s1["elite"]]))
+    for name, rid in zip(s1["elite"], elite1):
+        r = pickle.loads(g.get(rid))
+        h = campaign.Campaign(g)
+        ref = h.add_member(name, pb, x0s[int(name[1])], dict(opts, niter=4))
+        g.wait([ref])
+        ref = pickle.loads(g.get(ref))
+        assert r["member"] == name and r["history"] == ref["history"] and np.array_equal(r["x"], ref["x"])
+        assert len(r["history"]) == 5 and np.array_equal(r["u"], ref["u"])
+    last = c.result("elite2-0")
+    assert last["member"] == s2["elite"][0] and last["status"] == "failed"  # 20 more: converged, no further step
+    assert list(json.loads(g.get(vote))["scores"]) == s2["elite"]
+    s3 = c.add_selection(pb, 5, 1.)
+    g.wait([s3, *c.members.values()])
+    again = c.result("elite3-0")
+    assert again["history"] == last["history"] and np.array_equal(again["x"], last["x"])
+
+
+def test_query_by_committee(tmp_path):
+    """The disagreement of the members on candidate sources against its value from their last models."""
+    pb = Toy(str(tmp_path / "w"), n=8)
+    cand = Toy(str(tmp_path / "c"), n=8, seed=5)
+    g = campaign.LocalGraph(str(tmp_path / "scratch"), workers=3, kinds=dict(KINDS))
+    c = campaign.Campaign(g)
+    for k, v in enumerate((0., 0.5, -0.5)):
+        c.add_member(f"m{k}", pb, np.full(pb.n, v), dict(niter=2, step0=0.5))
+    q = c.add_query(cand)
+    g.wait([q])
+    q = json.loads(g.get(q))
+    xs = [c.result(m)["x"] for m in c.members]
+    ref = []
+    for s in range(3):
+        u = np.stack([pb.A[s] @ x for x in xs])  # toy_eval: the sources of the problem of the member
+        ref.append(np.sum(u.var(axis=0)) / np.sum(u.mean(axis=0) ** 2))
+    assert q["members"] == ["m0", "m1", "m2"] and np.allclose(q["disagreement"], ref) and not q["failed"]
+    assert q["ranking"] == [int(i) for i in np.argsort(-np.array(ref))]
+    assert all(np.isclose(sum(v), 1.) for v in q["stations"])
+    u = np.zeros((2, 3, 5, 3))
+    u[:, 0] = 1.
+    u[:, 1] = np.array([1., 3.])[:, None, None]
+    d, share = campaign.disagreement(u)
+    assert np.isclose(d, 1. / 5.) and np.allclose(share, (0., 1., 0.))
+    assert campaign.disagreement(u, np.array([[1.] * 3, [0.] * 3, [1.] * 3]))[0] == 0.

@@ -10,6 +10,14 @@ Task kinds (payload["kind"]):
          Output: the member's result (pickle: status, x, J, history, xs, u = traces of x).
   vote : after all members: a score per member (misfit of its last traces on the data of the vote,
          weights given, e.g. stations held out of the inversion), lowest first. Output: JSON.
+  select : a round of selection (F. Gatti: CVaR on the members that fit best): the same scores, the best
+         ceil(fraction n) members (the elite) go on for more iterations from their line-search state, the
+         others stop. Outputs: JSON (scores, ranking, elite, cvar = mean score of the best fraction), then
+         the result of each elite member, best first (given to its next step).
+  query : query by committee, after the members: forward simulations of the candidate sources on the last
+         model of each member, then the disagree task (takes over the output).
+  disagree : the spread of the members' traces for each candidate source. Output: JSON (disagreement and
+         ranking, the source on which the members disagree most first, and the spread per station).
 
 Data, each sent once and shared by every task that reads it: the mesh (per mesh directory), the problem
 (pickle of the Problem without its runner, backend and data, per member configuration), the inputs of a
@@ -37,8 +45,8 @@ import numpy as np
 from . import armonik_io, linesearch, misfit, model, task
 from .runner import Runner, SimulationError
 
-VERSION = 3
-PRIORITY = dict(eval=1, step=2, vote=2)
+VERSION = 4
+PRIORITY = dict(eval=1, step=2, vote=2, select=2, query=2, disagree=2)
 # model files of a forward directory, written by the eval task: left out of the inputs of a source
 MODEL_FILES = ("Lambda.h5", "Mu.h5", "Rho.h5", "material.spec", "material.input")
 
@@ -110,25 +118,101 @@ def step_task(ctx):
         st["u"] = u
     if x is None:
         out = dict(member=p["member"], status=st["phase"], x=st["x"], J=st["J"], history=st["history"],
-                   xs=st["xs"], u=st.get("u"), log=st.get("log", []))
+                   xs=st["xs"], u=st.get("u"), log=st.get("log", []), state=st)
         ctx.send({ctx.outputs[0]: pickle.dumps(out)})
         return
     submit_evaluation(ctx, p, st, x, ctx.outputs[0])
 
 
-def vote_task(ctx):
-    p = ctx.payload
+def member_scores(ctx, p):
+    """Results and scores of the members, by member name: misfit of their last traces on the data of the payload."""
     pb = load_problem(ctx, p)
     w = None if p["weights"] is None else np.asarray(p["weights"])
-    scores = {}
-    for name, rid in zip(p["members"], p["results"]):
-        r = pickle.loads(ctx.get(rid))
-        scores[name] = float(misfit.cost(r["u"], pb.dobs, pb.cfg.dt, w)) if r["u"] is not None else float("inf")
+    results = {r["member"]: r for r in (pickle.loads(ctx.get(rid)) for rid in p["results"])}
+    return results, {n: float(misfit.cost(r["u"], pb.dobs, pb.cfg.dt, w)) for n, r in results.items()}
+
+
+def vote_task(ctx):
+    _, scores = member_scores(ctx, ctx.payload)
+    ctx.send({ctx.outputs[0]: json.dumps(dict(scores=scores, ranking=sorted(scores, key=scores.get))).encode()})
+
+
+def elite_size(fraction, n):
+    assert 0. < fraction <= 1., fraction
+    return int(np.ceil(fraction * n - 1e-9))
+
+
+def cvar(scores, fraction):
+    """Mean of the lowest fraction of the scores (conditional value at risk of the best side: the elite of the
+    cross-entropy method); the last score counts for the part of it inside the fraction."""
+    v = np.sort(np.asarray(scores, float))
+    m = np.clip(fraction * len(v) - np.arange(len(v)), 0., 1.)
+    return float(m @ v / m.sum())
+
+
+def select_task(ctx):
+    p = ctx.payload
+    results, scores = member_scores(ctx, p)
     ranking = sorted(scores, key=scores.get)
-    ctx.send({ctx.outputs[0]: json.dumps(dict(scores=scores, ranking=ranking)).encode()})
+    elite = ranking[:len(ctx.outputs) - 1]
+    summary = dict(scores=scores, ranking=ranking, elite=elite, cvar=cvar(list(scores.values()), p["fraction"]))
+    ctx.send({ctx.outputs[0]: json.dumps(summary).encode()})
+    for name, out in zip(elite, ctx.outputs[1:]):
+        base = p["bases"][name]
+        st, x = linesearch.resume(pickle.loads(ctx.get(base["problem"])), results[name]["state"], p["niter"])
+        if x is None:  # its line search had failed: nothing to continue
+            ctx.send({out: pickle.dumps(results[name])})
+        else:
+            submit_evaluation(ctx, base, st, x, out)
 
 
-KINDS = dict(eval=eval_task, step=step_task, vote=vote_task)
+def query_task(ctx):
+    p = ctx.payload
+    evals, tasks = [], []
+    nsrc = len(p["inputs"])
+    results = [pickle.loads(ctx.get(rid)) for rid in p["results"]]
+    for r in results:
+        name, base = r["member"], p["bases"][r["member"]]
+        x = ctx.create({"x": armonik_io.encode_array(r["x"])})["x"]
+        names = [f"{name}-query-{s}" for s in range(nsrc)]
+        outs = ctx.reserve(names)
+        for s in range(nsrc):
+            tasks.append(dict(payload=dict(version=VERSION, kind="eval", problem=base["problem"], mesh=base["mesh"],
+                                           inputs=p["inputs"][s], x=x, source=s, grad=False),
+                              deps=[base["problem"], base["mesh"], p["inputs"][s], x], outputs=[outs[names[s]]]))
+        evals.append([outs[k] for k in names])
+    tasks.append(dict(payload=dict(version=VERSION, kind="disagree", members=[r["member"] for r in results], evals=evals,
+                                   weights=p["weights"]),
+                      deps=[e for row in evals for e in row], outputs=ctx.outputs))
+    ctx.submit(tasks)
+
+
+def disagreement(u, w=None):
+    """u (nmember, nsta, nt, 3), the traces of one source: the variance between the members over the energy of their
+    mean, sum_m |u_m - mean|^2 / (n |mean|^2), and the share of each station in it (w: weights (nsta, 3))."""
+    w = 1. if w is None else np.asarray(w, float)[:, None, :]
+    mean = u.mean(axis=0)
+    var = np.sum(w * np.mean((u - mean) ** 2, axis=0), axis=(1, 2))
+    return float(var.sum() / np.sum(w * mean ** 2)), var / max(var.sum(), np.finfo(float).tiny)
+
+
+def disagree_task(ctx):
+    p = ctx.payload
+    scores, stations, failed = [], [], []
+    for s in range(len(p["evals"][0])):
+        rs = [armonik_io.decode_result(ctx.get(row[s])) for row in p["evals"]]
+        failed += [dict(member=m, source=s, error=str(r["error"])) for m, r in zip(p["members"], rs) if "error" in r]
+        u = [r["u"] for r in rs if "error" not in r]
+        d, share = disagreement(np.stack(u), p["weights"]) if len(u) > 1 else (None, None)
+        scores.append(d)
+        stations.append(None if share is None else share.tolist())
+    ranking = sorted((s for s, d in enumerate(scores) if d is not None), key=lambda s: -scores[s])
+    ctx.send({ctx.outputs[0]: json.dumps(dict(members=p["members"], disagreement=scores, ranking=ranking,
+                                              stations=stations, failed=failed)).encode()})
+
+
+KINDS = dict(eval=eval_task, step=step_task, vote=vote_task, select=select_task, query=query_task,
+             disagree=disagree_task)
 
 
 def run_task(ctx, kinds=None):
@@ -162,7 +246,9 @@ class Campaign:
     def __init__(self, graph):
         self.g = graph
         self._blobs = {}
-        self.members = {}  # name -> result id
+        self.members = {}  # name -> result id; after a selection: the elite, best first, as "elite<round>-<rank>"
+        self.rounds = 0    # selections
+        self.bases = {}    # name -> payload common to its steps
 
     def blob(self, data):
         h = hashlib.sha1(data).hexdigest()
@@ -180,11 +266,11 @@ class Campaign:
         q.runner, q.backend, q.dobs = None, None, None
         return self.blob(pickle.dumps(q))
 
-    def _inputs(self, pb, i):
+    def _inputs(self, pb, i, grad=True):
         os.makedirs(pb.cfg.workdir, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=pb.cfg.workdir) as d:
             pb.runner.prepare(d)
-            pb.write_inputs(d, i, True)
+            pb.write_inputs(d, i, grad)
             files = [f for f in Runner.input_files(d) if f not in MODEL_FILES]
             return self.blob(armonik_io.pack(d, files))
 
@@ -196,24 +282,54 @@ class Campaign:
 
     def add_member(self, name, pb, x0, opts=None):
         """An inversion of pb from x0 (linesearch options opts); its result is self.members[name]."""
-        p = self._base(name, pb)
+        p = self.bases[name] = self._base(name, pb)
         st, x = linesearch.start(x0, opts)
         out = self.g.reserve([f"{name}-result"])[f"{name}-result"]
         submit_evaluation(self.g, p, st, x, out)
         self.members[name] = out
         return out
 
+    def _scored(self, kind, pb, weights, **more):
+        """Payload and dependencies of a task that scores every member on the data of pb."""
+        dobs = [self.blob(armonik_io.encode_array(d)) for d in pb.dobs]
+        payload = dict(version=VERSION, kind=kind, problem=self._problem(pb), dobs=dobs,
+                       results=list(self.members.values()),
+                       weights=None if weights is None else np.asarray(weights).tolist(), **more)
+        return payload, [payload["problem"], *dobs, *payload["results"]]
+
     def add_vote(self, pb, weights=None):
         """Vote of every member added so far: misfit of their last traces on the data of pb (weights:
         per station and component, e.g. the stations held out of the inversions; None: all)."""
-        dobs = [self.blob(armonik_io.encode_array(d)) for d in pb.dobs]
-        problem = self._problem(pb)
+        payload, deps = self._scored("vote", pb, weights)
         out = self.g.reserve(["vote"])["vote"]
-        names = list(self.members)
-        payload = dict(version=VERSION, kind="vote", problem=problem, dobs=dobs, members=names,
-                       results=[self.members[n] for n in names],
-                       weights=None if weights is None else np.asarray(weights).tolist())
-        self.g.submit([dict(payload=payload, deps=[problem, *dobs, *payload["results"]], outputs=[out])])
+        self.g.submit([dict(payload=payload, deps=deps, outputs=[out])])
+        return out
+
+    def add_selection(self, pb, niter, fraction=0.5, weights=None):
+        """The best fraction of the members (their misfit on the data of pb, as add_vote) go on for niter more
+        iterations, the others stop. Return the id of the summary. self.members becomes the elite, so that the votes,
+        queries and selections added next bear on it; which member each one is, is in the summary and in its
+        result ("member"). Use the weights of the inversions: stations held out for a vote would no longer be
+        independent of the choice."""
+        self.rounds += 1
+        names = [f"elite{self.rounds}-{i}" for i in range(elite_size(fraction, len(self.members)))]
+        payload, deps = self._scored("select", pb, weights, bases=self.bases, fraction=fraction, niter=niter)
+        outs = self.g.reserve(["selection", *names])
+        deps = list(dict.fromkeys([*deps, *(b["problem"] for b in self.bases.values())]))
+        self.g.submit([dict(payload=payload, deps=deps, outputs=[outs["selection"], *(outs[n] for n in names)])])
+        self.members = {n: outs[n] for n in names}
+        return outs["selection"]
+
+    def add_query(self, candidates, weights=None):
+        """Query by committee: candidates, a problem on the mesh and stations of the members whose sources are the
+        candidate ones (no data needed); which source would the members, as they end, disagree most about."""
+        assert len(self.members) > 1, "a committee needs at least two members"
+        inputs = [self._inputs(candidates, i, False) for i in range(len(candidates.cfg.sources))]
+        results = list(self.members.values())
+        payload = dict(version=VERSION, kind="query", results=results, bases=self.bases,
+                       inputs=inputs, weights=None if weights is None else np.asarray(weights).tolist())
+        out = self.g.reserve(["query"])["query"]
+        self.g.submit([dict(payload=payload, deps=results, outputs=[out])])
         return out
 
     def result(self, name):

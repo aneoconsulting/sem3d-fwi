@@ -29,6 +29,17 @@ def start(x0, opts=None):
     return st, st["x"]
 
 
+def resume(pb, st, niter):
+    """niter more iterations of an inversion that is done, as if they had been asked for at the start; its x is None
+    if its line search had failed."""
+    if st["phase"] == "failed":
+        return st, None
+    assert st["phase"] == "done", st["phase"]
+    st = dict(st, opts=dict(st["opts"], niter=st["opts"]["niter"] + niter), history=list(st["history"]),
+              xs=list(st["xs"]), log=list(st.get("log", [])))
+    return _new_iteration(pb, st)
+
+
 def _optimizer(pb, st):
     opt = LBFGS(m=st["opts"]["m"])
     M = precond_operator(pb, pb.scaling)
