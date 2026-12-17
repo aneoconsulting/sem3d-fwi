@@ -248,15 +248,17 @@ def forward(args):
            + ("" if args.pml == "follow" else f"_pml{args.pml}") + ("" if args.npml == 2 else f"_npml{args.npml}")
            + ("" if args.refine == 1 else f"_r{args.refine}") + ("" if args.ngll == 5 else f"_g{args.ngll}")
            + ("" if args.nsed is None else f"_e{args.nsed}")
-           + ("" if args.pml_apow == 10. else f"_apow{args.pml_apow:g}")
+           + ("" if args.pml_apow == 10. else f"_apow{args.pml_apow:g}") + ("" if args.pml_growth == 1. else f"_grow{args.pml_growth:g}")
+           + ("_h27" if args.hex27 else "") + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
            + ("" if args.force is None else "_force%g,%g" % tuple(args.force)) + ("_start" if args.start else ""))
     cfg, basin = e2vp2.config_3d(f"{ROOT}/forward_{tag}", NPZ, fmax=args.fmax, sim_time=args.time, relief=not args.flat,
-                                 nprocs=args.nprocs, npml=args.npml, refine=args.refine, ngll=args.ngll, nsed=args.nsed)
+                                 nprocs=args.nprocs, npml=args.npml, refine=args.refine, ngll=args.ngll, nsed=args.nsed,
+                                 grid_kind=args.grid, top_split=args.top_split)
     if args.force:  # one vertical force (I1) 10 m below the surface instead of the earthquake
         x, y = args.force
         cfg.sources = [sem_io.FileSource((x, y, float(basin.mesh_surface(x, y)) - 10.), *e2vp.time_function("I1", args.fmax),
                                          direction=(0., 0., 1.))]
-    cfg.pml_apow = args.pml_apow
+    cfg.pml_apow, cfg.pml_growth, cfg.mesh_hex27 = args.pml_apow, args.pml_growth, args.hex27
     lam, mu, rho = start_model(cfg, basin) if args.start else true_model(cfg, basin, rock=args.rock)
     t = time.time()
     u = problem.observed(cfg, Runner(cfg), cfg.workdir, lam, mu, rho, pml=args.pml)[0]
@@ -316,7 +318,9 @@ def site(args):
 def observed(args, work):
     """cfg and basin of a problem in work, the data of the true model on its grid, and that model (lambda, mu, rho)."""
     n = "" if args.nprocs == 4 else f"_n{args.nprocs}"
-    cfg, basin = e2vp2.config_3d(work, NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs)
+    cfg, basin = e2vp2.config_3d(work, NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, grid_kind=args.grid,
+                                 top_split=args.top_split)
+    cfg = dataclasses.replace(cfg, mesh_hex27=args.hex27)
     data, _ = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{n}", NPZ, fmax=args.fmax, nsources=args.nsources,
                               nprocs=args.nprocs)
     lam_t, mu_t, rho = true_model(cfg, basin)
@@ -363,7 +367,9 @@ def gradcheck(args):
     at (500, -500) m: g . dx against (J(x + h dx) - J(x)) / h, and the centered difference for each h given with -h. --param interface: a bump of the bedrock depth
     on its map, centred at the same point (h = 1e-2: 1 m deeper at its centre); interface-v0g: then v0 alone (h = 1e-2:
     1 m/s) and g alone (5e-3 /s); interface-pw: then the Vs of each knot alone (h = 1e-2: 1 m/s)."""
-    tag = f"f{args.fmax:g}" + ("" if args.param == "kg" else f"_{args.param}") + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+    tag = (f"f{args.fmax:g}" + ("" if args.param == "kg" else f"_{args.param}") + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+           + ("" if args.nsources == 3 else f"_s{args.nsources}") + ("_h27" if args.hex27 else "")
+           + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}"))
     pb, _, basin = make_problem(args, f"{ROOT}/gradcheck_{tag}")
     x = np.zeros(pb.size)
     J0, _, g = pb.evaluate(x, "x0")
@@ -552,33 +558,57 @@ def jswap(args):
         json.dump(dict(J=float(J), fmax=args.fmax, swap=args.swap, nsources=args.nsources, rms=rms), f, indent=1)
 
 
+def source_weights(stations, nquake, forces, mask, d, radius):
+    """Misfit weights (nsrc, nsta, 3) from mask (nsta, 3): for each force (x, y), the stations closer than radius
+    horizontally get 0 (its near field, where its traces are largest and least informative on the sediments), then its
+    weights are scaled so that its weighted data d (nsrc, nsta, nt, 3) weigh as much as those of the first earthquake."""
+    st = np.asarray(stations)
+    w = np.repeat(np.asarray(mask, float)[None], len(d), axis=0)
+    for i, (x, y) in enumerate(forces):
+        w[nquake + i][np.hypot(st[:, 0] - x, st[:, 1] - y) < radius] = 0.
+    energy = np.einsum("snc,sntc->s", w, d ** 2)
+    w[nquake:] *= (energy[0] / energy[nquake:])[:, None, None]
+    return w
+
+
 def run_campaign(args):
-    """Inversions of --param from each start map of --bedrocks with each PML configuration of --pmls (npml,apow), as
-    one task graph (semfwi.campaign), then a vote: the misfit of their last traces on --heldout surface stations, zero
-    weight in the inversions. The data are those of the true model with PMLs of --data-npml elements and --data-ngll
-    GLL points (more precise than every member, so that no member shares their PML or mesh error), simulated once and
-    resampled on the time grid of each member. Nothing of the true model is used beyond the data: a member is judged
-    by J, the vote and the cost only. campaign_<tag>.json, and the last x of each member in campaign_<tag>/."""
+    """Inversions of --param from each start map of --bedrocks with each PML configuration of --pmls
+    (npml,apow[,growth]), as one task graph (semfwi.campaign), then a vote: the misfit of their last traces on
+    --heldout surface stations, zero weight in the inversions. The sources: --nsources earthquakes, then a vertical
+    force at each (x,y) of --forces, without the stations within --force-radius and weighing as much as the first
+    earthquake (source_weights). The data are those of the true model with PMLs of --data-npml elements and
+    --data-ngll GLL points (more precise than every member, so that no member shares their PML or mesh error),
+    simulated once and resampled on the time grid of each member; --hex27: the members on 27-node elements.
+    Nothing of the true model is used beyond the data: a member is judged by J, the vote and the cost only.
+    campaign_<tag>.json, and the last x of each member in campaign_<tag>/."""
     from semfwi import campaign
-    pmls = [tuple(float(v) for v in s.split(",")) for s in args.pmls]
-    tag = (f"f{args.fmax:g}_s{args.nsources}_{args.param}_" + "+".join(args.bedrocks) + "_pml"
-           + "+".join(f"{n:g}-{a:g}" for n, a in pmls) + f"_h{args.heldout}")
+    pmls = [tuple(float(v) for v in s.split(",")) + (1.,) * (3 - len(s.split(","))) for s in args.pmls]
+    forces = [tuple(float(v) for v in s.split(",")) for s in args.forces]
+    fname = "".join(f"_F{x:g},{y:g}" for x, y in forces)
+    pname = {p: f"pml{p[0]:g}-{p[1]:g}" + ("" if p[2] == 1. else f"-g{p[2]:g}") for p in pmls}
+    tag = (f"f{args.fmax:g}_s{args.nsources}{fname}_{args.param}_" + "+".join(args.bedrocks) + "_" + "+".join(pname.values())
+           + ("_h27" if args.hex27 else "") + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
+           + f"_h{args.heldout}")
     work = f"{ROOT}/campaign_{tag}"
-    data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}_npml{args.data_npml}_g{args.data_ngll}", NPZ,
-                                  fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, npml=args.data_npml, ngll=args.data_ngll)
-    lam_t, mu_t, rho = true_model(data, basin)
-    dref = problem.observed(data, Runner(data), data.workdir, lam_t, mu_t, rho, pml="follow")
+    data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{fname}_npml{args.data_npml}_g{args.data_ngll}",
+                                  NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, npml=args.data_npml,
+                                  ngll=args.data_ngll, forces=forces)
+    dref = problem.observed(data, Runner(data), data.workdir, *true_model(data, basin), pml="follow")
     nsurf = len(data.stations) - 3  # the surface grid, then the vertical array (always in the inversions)
-    w = np.ones((len(data.stations), 3))
-    w[np.round(np.linspace(0, nsurf - 1, args.heldout)).astype(int)] = 0.
+    held = np.zeros((len(data.stations), 3))
+    held[np.round(np.linspace(0, nsurf - 1, args.heldout)).astype(int)] = 1.
+    w = source_weights(data.stations, args.nsources, forces, 1. - held, dref, args.force_radius)
+    wvote = source_weights(data.stations, args.nsources, forces, held, dref, args.force_radius)
     members = {}
-    for npml, apow in pmls:
-        cfg, basin = e2vp2.config_3d(f"{work}/pml{npml:g}-{apow:g}", NPZ, fmax=args.fmax, nsources=args.nsources,
-                                     nprocs=args.nprocs, npml=int(npml))
-        cfg = dataclasses.replace(cfg, pml_apow=apow, weights=w.tolist())
+    for p in pmls:
+        cfg, basin = e2vp2.config_3d(f"{work}/{pname[p]}", NPZ, fmax=args.fmax, nsources=args.nsources,
+                                     nprocs=args.nprocs, npml=int(p[0]), forces=forces, grid_kind=args.grid,
+                                     top_split=args.top_split)
+        cfg = dataclasses.replace(cfg, pml_apow=p[1], pml_growth=p[2], mesh_hex27=args.hex27, weights=w.tolist())
         dobs = resample(dref, data.dt, cfg.dt, cfg.nt)
+        rho = true_model(cfg, basin)[2]  # the density is not inverted (make_problem)
         for b in args.bedrocks:
-            members[f"pml{npml:g}-{apow:g}_{b}"] = build_problem(args, cfg, basin, dobs, rho, b)
+            members[f"{pname[p]}_{b}"] = build_problem(args, cfg, basin, dobs, rho, b)
     if args.graph == "armonik":
         from semfwi.armonik_graph import ArmoniKGraph
         g = ArmoniKGraph()
@@ -588,9 +618,9 @@ def run_campaign(args):
         c = campaign.Campaign(g)
         for name, pb in members.items():
             c.add_member(name, pb, np.zeros(pb.size), dict(niter=args.iters, step0=0.05))
-        vote = c.add_vote(next(iter(members.values())), 1. - w)
+        vote = c.add_vote(next(iter(members.values())), wvote)
         g.wait([*c.members.values(), vote])
-        out = dict(vote=json.loads(g.get(vote)), heldout=np.nonzero(w[:, 0] == 0)[0].tolist(), members={})
+        out = dict(vote=json.loads(g.get(vote)), heldout=np.nonzero(held[:, 0])[0].tolist(), members={})
         for name in c.members:
             r = c.result(name)
             np.save(f"{work}/{name}_x.npy", r["x"])
@@ -631,12 +661,18 @@ def main():
     ap.add_argument("--refine", type=int, default=1,
                     help="forward: elements refine times smaller, source and model files of --fmax (mesh convergence)")
     ap.add_argument("--pml-apow", type=float, default=10., help="forward: Apow of the PML damping (Config.pml_apow)")
+    ap.add_argument("--pml-growth", type=float, default=1., help="forward: width ratio of consecutive PML elements (Config.pml_growth)")
+    ap.add_argument("--grid", choices=("regular", "gll"), default="regular", help="forward, campaign, the problems: parameter grid (e2vp2.config_3d)")
+    ap.add_argument("--top-split", type=int, default=1, help="--grid gll: intervals of the first element split in")
+    ap.add_argument("--hex27", action="store_true", help="forward, campaign, the problems: 27-node elements (Config.mesh_hex27)")
     ap.add_argument("--force", type=float, nargs=2, default=None, help="forward: a vertical surface force at x y instead of the earthquake")
     ap.add_argument("--start", action="store_true", help="forward: the start model (start_model) instead of the true one")
     ap.add_argument("--nsed", type=int, default=None, help="forward: elements across the sediment box (e2vp2.config_3d)")
     ap.add_argument("--bedrocks", nargs="+", metavar="TAG", help="campaign: the start maps, bedrock_TAG.npz")
     ap.add_argument("--pmls", nargs="+", default=["2,10"], metavar="NPML,APOW", help="campaign: the PML configurations")
     ap.add_argument("--heldout", type=int, default=12, help="campaign: surface stations of the vote, out of the inversions")
+    ap.add_argument("--forces", nargs="*", default=[], metavar="X,Y", help="campaign: vertical surface forces after the earthquakes")
+    ap.add_argument("--force-radius", type=float, default=750., help="campaign: stations within it out of the misfit of a force")
     ap.add_argument("--data-npml", type=int, default=4, help="campaign: PML elements of the data")
     ap.add_argument("--data-ngll", type=int, default=7, help="campaign: GLL points of the data")
     ap.add_argument("--graph", choices=("local", "armonik"), default="local", help="campaign: where the task graph runs")

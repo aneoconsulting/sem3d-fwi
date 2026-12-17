@@ -125,3 +125,20 @@ def test_resample():
     assert np.array_equal(r.resample(u, dt, dt, 7044), u)
     with pytest.raises(AssertionError):
         r.resample(u, dt, dt_out, 3500)
+
+
+def test_source_weights():
+    """run_e2vp3d.source_weights: the near field of a force out, its weighted data as heavy as the first earthquake's."""
+    import run_e2vp3d as r
+    st = [(x, 0., 0.) for x in (-1000., 0., 500., 1000.)]
+    d = np.ones((3, 4, 10, 3))
+    d[1] *= 2.
+    d[2] *= 1e-5
+    d[2, 3] *= 100.  # the force at (1000, 0): its own station far larger
+    mask = np.ones((4, 3))
+    mask[0] = 0.
+    w = r.source_weights(st, 2, [(1000., 0.)], mask, d, 750.)
+    assert w.shape == (3, 4, 3) and np.array_equal(w[0], mask) and np.array_equal(w[1], mask)
+    assert np.all(w[2, [0, 2, 3]] == 0.) and w[2, 1, 0] > 0.
+    e = np.einsum("snc,sntc->s", w, d ** 2)
+    assert np.isclose(e[2], e[0])

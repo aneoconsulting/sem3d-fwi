@@ -16,7 +16,7 @@ import re
 
 import numpy as np
 
-from semfwi import hexmesh, sem_io
+from semfwi import hexmesh, model, sem_io
 from semfwi.config import Config, Grid
 
 import e2vp
@@ -137,7 +137,7 @@ EXTRA_SOURCES = [(-1500., 1200., -3000., 200.), (1600., -1000., -2500., 320.), (
 
 
 def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, station_step=500.,
-              nsources=1, nprocs=4, grid_h=None, relief=True, npml=2, refine=1, ngll=5, nsed=None):
+              nsources=1, nprocs=4, grid_h=None, relief=True, npml=2, refine=1, ngll=5, nsed=None, forces=(), grid_kind="regular", top_split=1):
     """Box of 2 half around the epicentre, from the meshed surface down to the elevation z0 - depth.
     Elements of h = 125 m / fmax horizontally (about one S wavelength at the surface, at the slowest Vs of the sediments);
     vertically max(4, 500 m / h) elements of h over the sediments (the model files, at least 500 m below the flat
@@ -154,7 +154,13 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
     refine: elements refine times smaller in every direction, the source, the model files and the box of the
     sediment elements those of fmax (mesh convergence); ngll: GLL points per direction of each element;
     nsed: elements across the box of the sediment elements (default its 4 refine at 0.5 Hz), h = that box / nsed
-    (larger elements for ngll > 5 at the same model files)."""
+    (larger elements for ngll > 5 at the same model files); forces: (x, y) of vertical forces 10 m below the surface
+    (time function I1, unit amplitude), sources after the nsources earthquakes.
+    grid_kind "gll": a parameter grid on GLL points of the sediment elements instead (F. Gatti): horizontally every
+    h / 2 (corners and centres of the elements, GLL points for an odd ngll, whatever the relief since the mesh only
+    moves vertically), vertically all the GLL depths of the elements of the flat mesh (on the GLL points where the
+    surface is flat, stretched by at most 1 + relief / topo_depth elsewhere), each interval of the first element below
+    the surface and above it split in top_split (finer near the surface)."""
     basin = Basin(npz, half, relief=relief)
     topo = os.path.join(workdir, "topography.npz")
     os.makedirs(workdir, exist_ok=True)
@@ -177,6 +183,15 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
     nz_below, nz_above = int(round(sed / hz)), int(np.ceil(zmax / hz)) + 1
     grid = Grid(xmin=(-half, -half, -sed), h=(gh, gh, hz),
                 n=(int(round(2 * half / gh)) + 1,) * 2 + (nz_below + nz_above + 1,))
+    if grid_kind == "gll":
+        gh = h / 2
+        offsets = model.gll_axis([0., h], ngll)[:-1]  # GLL points of one element but its top
+        nel = n_top + int(np.ceil(zmax / h)) + 1  # the elements of the sediment box, then above the flat surface
+        z = np.append((-sed + h * np.arange(nel)[:, None] + offsets).ravel(), -sed + h * nel)
+        top = z[1:] > -h + 1e-6  # intervals ending in the first element below the surface or above it
+        z = np.append(np.concatenate([np.linspace(a, b, top_split + 1)[:-1] if t else [a]
+                                      for a, b, t in zip(z[:-1], z[1:], top)]), z[-1])
+        grid = Grid(xmin=(-half, -half, 0.), h=(gh, gh, 1.), n=(int(round(2 * half / gh)) + 1,) * 2 + (1,), z=z)
     # Courant: smallest GLL spacing (0.1727 h_vertical for ngll = 5), largest Vp of the layer
     gll = np.sort(np.concatenate(([-1., 1.], np.polynomial.legendre.Legendre.basis(ngll - 1).deriv().roots())))
     dx = round(float(np.diff(gll).min()) / 2, 4)  # 4 digits: the dt of ngll = 5 unchanged
@@ -194,6 +209,8 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
     srcs = [sem_io.FileSource((x, y, src["z"] - basin.z0 if z is None else z - basin.z0), t, f,
                               moment=e2vp.moment_tensor(strike, src["dip"], src["rake"], m0))
             for x, y, z, strike in [(0., 0., None, src["strike"])] + EXTRA_SOURCES[:nsources - 1]]
+    srcs += [sem_io.FileSource((x, y, float(basin.mesh_surface(x, y)) - 10.), *e2vp.time_function("I1", fmax),
+                               direction=(0., 0., 1.)) for x, y in forces]
     xs = np.arange(-half + station_step, half - station_step + 1e-9, station_step)
     pts = [(a, b, 0.) for a in xs for b in xs] + [(0., 0., -d) for d in (10., 100., 1000.)]
     cfg = Config(workdir=workdir, L=2 * half, x0=-half, depth=depth, h_elem=h, ngll=ngll, layers=layers,
