@@ -8,6 +8,12 @@ import functools
 import h5py
 import numpy as np
 
+# Local coordinates of the 27 control nodes of SEM3D (shape27_func): corners, mid-edges, mid-faces, centre
+HEX27 = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1),
+         (0, -1, -1), (1, 0, -1), (0, 1, -1), (-1, 0, -1), (-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0),
+         (0, -1, 1), (1, 0, 1), (0, 1, 1), (-1, 0, 1), (0, 0, -1), (0, -1, 0), (1, 0, 0), (0, 1, 0), (-1, 0, 0),
+         (0, 0, 1), (0, 0, 0)]
+
 
 def grid_mesh(cfg):
     """Nodes (npoints x 3), elements (nelem x 8), material per element and material table of the
@@ -16,35 +22,47 @@ def grid_mesh(cfg):
 
     The material table is a list of (type, layer, pml): type "S" or "P", layer the solid material
     it derives from, pml (xpos, xwidth, ypos, ywidth, zpos, zwidth) for "P". The PML materials are
-    numbered in the order the elements meet them (RectMesh::get_mat), layer by layer, then z, y, x."""
-    npml, h = cfg.npml, cfg.h_elem
+    numbered in the order the elements meet them (RectMesh::get_mat), layer by layer, then z, y, x.
+
+    cfg.pml_growth g: the k-th PML element from the inside is g^k times as wide as the elements next to the PMLs
+    (h_elem on the sides, the last layer's step at the bottom), the PML as wide as their sum (1: the on-the-fly
+    mesher's). cfg.mesh_hex27: 27 control nodes per element instead of 8 (SEM3D shape27 order), on a grid twice as
+    fine, so that build moves the mid-edge, mid-face and centre nodes onto the topography as well (same geometry
+    without it)."""
+    npml, h, g = cfg.npml, cfg.h_elem, cfg.pml_growth
     layers = [list(l) for l in cfg.layer_list]
     xmin0, xmax0 = cfg.x0, cfg.x0 + cfg.L
     zmin0 = -sum(th for th, _ in layers)
     # PMLs outside [x0, x0 + L]^2 x [zmin0, 0] (RectMesh::apply_pml_borders)
-    xmin = xmin0 - npml * h
-    nxy = int((xmax0 - xmin0 + 2 * npml * h) / h)
+    grow = np.cumsum(g ** np.arange(npml))  # distance of the PML nodes from the inner boundary, in steps
+    wxy = h * (grow[-1] if npml else 0.)
+    nin = int(round((xmax0 - xmin0) / h))
+    nxy = nin + 2 * npml
     zstep_bottom = layers[-1][0] / layers[-1][1]
-    layers[-1] = [layers[-1][0] + npml * zstep_bottom, layers[-1][1] + npml]
+    wz = zstep_bottom * (grow[-1] if npml else 0.)
     # Nodes: layer by layer from the top, x fastest (RectMesh::create_linear_grid_nodes)
     zs, top = [0.], 0.
     for th, n in layers:
         zs += list(top - (th / n) * np.arange(1, n + 1))
         top -= th
-    zs = np.array(zs)
-    xs = xmin + h * np.arange(nxy + 1)
+    zs = np.array(zs + list(zmin0 - zstep_bottom * grow))
+    xs = np.concatenate([xmin0 - h * grow[::-1], xmin0 + h * np.arange(nin + 1), xmax0 + h * grow])
+    q = 2 if cfg.mesh_hex27 else 1
+    if q == 2:  # the midpoints of the steps
+        xs = np.sort(np.concatenate([xs, 0.5 * (xs[1:] + xs[:-1])]))
+        zs = -np.sort(-np.concatenate([zs, 0.5 * (zs[1:] + zs[:-1])]))
     Z, Y, X = np.meshgrid(zs, xs, xs, indexing="ij")
     nodes = np.stack([X.ravel(), Y.ravel(), Z.ravel()], axis=1)
 
-    def idx(i, j, k):
-        return (k * (nxy + 1) + j) * (nxy + 1) + i
-
-    nz = len(zs) - 1
+    nz = (len(zs) - 1) // q
     k, j, i = (a.ravel() for a in np.meshgrid(np.arange(nz), np.arange(nxy), np.arange(nxy), indexing="ij"))
-    # Lower face then upper face, counterclockwise seen from above (RectMesh::create_linear_element)
-    elems = np.stack([idx(i, j, k + 1), idx(i + 1, j, k + 1), idx(i + 1, j + 1, k + 1), idx(i, j + 1, k + 1),
-                      idx(i, j, k), idx(i + 1, j, k), idx(i + 1, j + 1, k), idx(i, j + 1, k)], axis=1)
-    layer = np.repeat(np.arange(len(layers)), [n for _, n in layers])[k]
+    # Local (xi, eta, zeta) of each control node, zeta up: lower face then upper face, counterclockwise seen from above
+    # (RectMesh::create_linear_element), then for Hex27 the mid-edge, mid-face and centre nodes (SEM3D shape27_func)
+    loc = HEX27[:8] if q == 1 else HEX27
+    n1 = q * nxy + 1
+    elems = np.stack([((q * k + (1 - c) * q // 2) * n1 + q * j + (b + 1) * q // 2) * n1 + q * i + (a + 1) * q // 2
+                      for a, b, c in loc], axis=1)
+    layer = np.repeat(np.arange(len(layers)), [n for _, n in layers[:-1]] + [layers[-1][1] + npml])[k]  # bottom PMLs: last layer
     W, E = i < npml, i > nxy - npml - 1
     S, N = j < npml, j > nxy - npml - 1
     D = k > nz - npml - 1
@@ -55,9 +73,9 @@ def grid_mesh(cfg):
         key = (int(layer[e]), bool(W[e]), bool(E[e]), bool(S[e]), bool(N[e]), bool(D[e]))
         if key not in known:
             l, w, ea, s, n, d = key
-            xp, xw = (xmin0, -npml * h) if w else (xmax0, npml * h) if ea else (0., 0.)
-            yp, yw = (xmin0, -npml * h) if s else (xmax0, npml * h) if n else (0., 0.)
-            zp, zw = (zmin0, -npml * zstep_bottom) if d else (0., 0.)
+            xp, xw = (xmin0, -wxy) if w else (xmax0, wxy) if ea else (0., 0.)
+            yp, yw = (xmin0, -wxy) if s else (xmax0, wxy) if n else (0., 0.)
+            zp, zw = (zmin0, -wz) if d else (0., 0.)
             known[key] = len(table)
             table.append(("P", l, (xp, xw, yp, yw, zp, zw)))
         mats[e] = known[key]
@@ -137,7 +155,7 @@ def write(d, cfg, nodes, elems, mats, table):
     of cfg.layer_props, or lam0, mu0, rho0 for the layers read from the model files)."""
     with h5py.File(f"{d}/mesh.h5", "w") as f:
         f["Nodes"] = nodes
-        f["Sem3D/Hexa8"] = elems.astype(np.int32)
+        f[f"Sem3D/Hexa{elems.shape[1]}"] = elems.astype(np.int32)
         f["Sem3D/Mat"] = mats.astype(np.int32)
     props = cfg.layer_props or [None] * len(cfg.layer_list)
     lines = [f"{len(table)}"]

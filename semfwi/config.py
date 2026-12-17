@@ -96,6 +96,10 @@ class Config:
     # mesher; forced by a topography: npz file (x, y axes, z elevations of shape (len(y), len(x)))
     # that the free surface follows, the mesh becoming flat at z = -topo_depth
     mesh_hex8: bool = False
+    # hexmesh only: 27 control nodes per element (quadratic geometry, following the topography between the corners),
+    # and PML elements growing by pml_growth from the inside (hexmesh.grid_mesh)
+    mesh_hex27: bool = False
+    pml_growth: float = 1.
     topography: str = None
     topo_depth: float = 0.
     # Strain output: one step every strain_period (the number of steps must be a multiple of it)

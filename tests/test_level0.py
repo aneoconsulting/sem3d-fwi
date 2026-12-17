@@ -992,6 +992,36 @@ def test_hex8_grid_mesh(tmp_path):
         assert f["Sem3D/Hexa8"].shape == elems.shape and np.array_equal(f["Sem3D/Mat"][:], mats)
 
 
+def test_hex27_and_pml_growth(tmp_path):
+    """mesh_hex27: the elements and materials of Hex8, the 27 nodes where the trilinear map of the corners puts the
+    local points of hexmesh.HEX27, and on the topography for those of the free surface; pml_growth: PML elements
+    50, 100 m wide (g = 2) on the sides, as wide in the PML table."""
+    cfg = Config(workdir="/a", L=400., h_elem=50., x0=-200., npml=2, layers=[(20., 1), (80., 2), (300., 3)])
+    n8, e8, m8, t8 = hexmesh.grid_mesh(cfg)
+    n27, e27, m27, t27 = hexmesh.grid_mesh(dataclasses.replace(cfg, mesh_hex27=True))
+    assert e27.shape == (len(e8), 27) and np.array_equal(m27, m8) and t27 == t8
+    assert np.allclose(n27[e27[:, :8]], n8[e8])
+    v = n8[e8]
+    for col, (a, b, c) in enumerate(hexmesh.HEX27):
+        w = [(1 + a * xa) * (1 + b * xb) * (1 + c * xc) / 8 for xa, xb, xc in hexmesh.HEX27[:8]]
+        assert np.allclose(n27[e27[:, col]], np.einsum("k,ekd->ed", w, v))
+    assert len(np.unique(e27)) == len(n27)
+    x = np.linspace(-400., 400., 81)
+    X, Y = np.meshgrid(x, x)
+    np.savez(tmp_path / "topo.npz", x=x, y=x, z=60. * np.cos(np.pi * np.minimum(np.hypot(X, Y), 150.) / 300.) ** 2)
+    topo = dataclasses.replace(cfg, layers=[(400., 8)], topography=str(tmp_path / "topo.npz"), topo_depth=200.,
+                               mesh_hex27=True)
+    nodes, elems = hexmesh.build(topo)[:2]
+    top = hexmesh.grid_mesh(topo)[0][:, 2] == 0.
+    assert np.allclose(nodes[top, 2], hexmesh.surface_offset(topo.topography, nodes[top, 0], nodes[top, 1]))
+    assert np.all(_center_jacobian(nodes, elems[:, :8]) > 0)
+    nodes, elems, mats, table = hexmesh.grid_mesh(dataclasses.replace(cfg, pml_growth=2.))
+    xs = np.unique(nodes[:, 0])
+    assert np.allclose(xs[:3], (-350., -250., -200.)) and np.allclose(xs[-3:], (200., 250., 350.))
+    assert np.isclose(nodes[:, 2].min(), -400. - 100. * 3)
+    assert {abs(p[1]) for _, _, p in table if p} >= {150.} and {p[5] for _, _, p in table if p} == {0., -300.}
+
+
 def test_hex8_topography(tmp_path):
     """The free surface follows the topography, the mesh is unchanged below topo_depth, the
     elements stay valid; a topography reaching the PMLs is refused."""
