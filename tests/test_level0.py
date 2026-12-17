@@ -1022,6 +1022,35 @@ def test_hex27_and_pml_growth(tmp_path):
     assert {abs(p[1]) for _, _, p in table if p} >= {150.} and {p[5] for _, _, p in table if p} == {0., -300.}
 
 
+def test_pml_damping_of_reference(tmp_path):
+    """write_pml_materials: with a reference model the damping Apow Vp of each PML is that of the reference whatever the
+    model, its properties those of the model; unchanged for the reference itself, without one, or with pml_damping_vp."""
+    from semfwi.config import Grid
+    cfg = Config(workdir="/a", L=400., h_elem=50., x0=-200., npml=2, layers=[(100., 2), (300., 3)],
+                 grid=Grid(xmin=(-200., -200., -400.), h=(50., 50., 50.), n=(9, 9, 9)))
+    Z = cfg.grid.mesh()[2]
+    rho = np.full(Z.shape, 2000.)
+    mu = 2e9 * (1. - Z / 400.)
+    ref = (2. * mu, mu, rho)
+    new = (2. * mu * (1. + 0.2 * (Z > -90.)), mu, rho)
+
+    def written(m, cfg=cfg, **kw):
+        hexmesh.write(tmp_path, cfg, *hexmesh.grid_mesh(cfg))
+        model.write_pml_materials(tmp_path, cfg, *m, **kw)
+        lines = open(tmp_path / "material.input").read().splitlines()
+        i = lines.index("# PML properties")
+        vp = np.array([float(l.split()[1]) for l in lines[1:i] if l.startswith("P")])
+        pml = [l.split() for l in lines[i + 2:]]
+        return vp, np.array([float(l[1]) for l in pml]), [l[0:1] + l[2:] for l in pml]
+    vp0, a0, rest0 = written(ref, ref=ref)
+    vp1, a1, rest1 = written(new, ref=ref)
+    assert np.allclose(a0, 10.) and np.allclose(a1 * vp1, 10. * vp0, rtol=1e-9) and rest1 == rest0
+    top = np.array([l[-1] == "0" for l in rest1])
+    assert np.all(vp1[top] > 1.01 * vp0[top]) and np.array_equal(vp1[~top], vp0[~top])
+    assert np.all(written(new)[1] == 10.)
+    assert np.all(written(new, dataclasses.replace(cfg, pml_damping_vp=1500.), ref=ref)[1] == 10.)
+
+
 def test_hex8_topography(tmp_path):
     """The free surface follows the topography, the mesh is unchanged below topo_depth, the
     elements stay valid; a topography reaching the PMLs is refused."""

@@ -78,11 +78,14 @@ def node_layers(cfg):
     return np.where(zf > 1e-6, -1, cfg.layer_index(np.minimum(zf, 0.)))
 
 
-def write_pml_materials(d, cfg, lam, mu, rho):
+def write_pml_materials(d, cfg, lam, mu, rho, ref=None):
     """Extends the model into the PMLs: each PML material gets the mean properties
     (over the grid nodes of the layer, below the free surface) of the solid layer it depends on,
     or its constant properties (cfg.layer_props).
-    Rewrites the P lines of material.input (the mesh only stores material indices)."""
+    Rewrites the P lines of material.input (the mesh only stores material indices).
+    ref (lam, mu, rho): the damping of each PML, Apow Vp / width (...)^npow in SEM3D with the Vp of the PML, keeps the
+    Vp that ref gives its layer: Apow is written times Vp(ref) / Vp. Otherwise the damping changes with the model, an
+    effect on J that the kernels of lambda and mu do not contain."""
     lines = open(f"{d}/material.input").read().splitlines()
     nmat = int(lines[0])
     ipml = lines.index("# PML properties")
@@ -90,11 +93,20 @@ def write_pml_materials(d, cfg, lam, mu, rho):
     layer_of_node = node_layers(cfg)
     nl = len(cfg.layer_list)
     const = cfg.layer_props or [None] * nl
-    props = []
-    for l in range(nl):
-        sel = layer_of_node == l
-        lm, mm, rm = const[l] or (a[sel].mean() for a in (lam, mu, rho))
-        props.append((np.sqrt((lm + 2 * mm) / rm), np.sqrt(mm / rm), rm))
+
+    def layer_means(m):
+        out = []
+        for l in range(nl):
+            sel = layer_of_node == l
+            lm, mm, rm = const[l] or (a[sel].mean() for a in m)
+            out.append((np.sqrt((lm + 2 * mm) / rm), np.sqrt(mm / rm), rm))
+        return out
+    props = layer_means((lam, mu, rho))
+    if ref is not None and not cfg.pml_damping_vp:  # else SEM3D takes the same velocity for every PML
+        ratio = [r[0] / p[0] for r, p in zip(layer_means(ref), props)]
+        for i, l in enumerate(parents, ipml + 2):
+            npow, _, rest = lines[i].split(None, 2)
+            lines[i] = f"{npow} {np.format_float_positional(cfg.pml_apow * ratio[l], trim='0')} {rest}"
     k = 0
     for i in range(1, nmat + 1):
         if lines[i].startswith("P"):

@@ -108,8 +108,8 @@ class Config:
     # simulation writes displacements, 6 times smaller than strains, and no adjoint strain is
     # written. SEMFWI_KERNELS_IN_SEM=0 falls back to the strain files and the kernels in Python.
     kernels_in_sem: bool = os.environ.get("SEMFWI_KERNELS_IN_SEM", "1") != "0"
-    # P velocity of the damping profile of the PMLs (pml_damping_vp of SEM3D); 0: the local
-    # velocity, so that the damping changes with the model when the PMLs extend it
+    # P velocity of the damping profile of the PMLs (pml_damping_vp of SEM3D), the same for all; 0: the velocity
+    # of each PML, that of the reference model in a Problem whose PMLs follow the model (model.write_pml_materials)
     pml_damping_vp: float = 0.
     # Damping profile of the PMLs, alpha = pml_apow vp / width (distance into the PML / width)^pml_npow
     # (SEM3D define_alpha_PML), written by hexmesh; the on-the-fly mesher always writes 2 and 10.

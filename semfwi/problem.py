@@ -28,7 +28,8 @@ layer changes its PMLs; the gradient includes this dependence, from the PML kern
 into the PMLs point by point, from the inner edge of each PML, as in Fathi et al.; the gradient
 includes the PML kernels, but each edge node drives a whole PML column and gets a much larger
 gradient than the interior, which stalls the inversion), None (mesher properties) or a fixed
-(lam, mu, rho). The PML damping uses cfg.pml_damping_vp when set (independent of the model).
+(lam, mu, rho). With follow, the PML damping is that of the reference
+model, layer by layer, or uses cfg.pml_damping_vp when set: it must not change with the model, the kernels ignore it.
 
 InterfaceProblem: the unknowns are the depth of one interface on a coarse map instead (its docstring).
 
@@ -49,8 +50,9 @@ from .backend import Job, LocalBackend
 
 
 
-def write_model(d, cfg, lam, mu, rho, pml):
-    """Model files of a run directory, the PMLs as for Problem(pml=...)."""
+def write_model(d, cfg, lam, mu, rho, pml, ref=None):
+    """Model files of a run directory, the PMLs as for Problem(pml=...), with the damping of the model ref if given
+    (model.write_pml_materials)."""
     model.write_model(d, cfg.grid, lam, mu, rho, nmat=len(cfg.layer_list), file_layers=cfg.file_layers)
     if pml == "copy" and cfg.layer_props is not None:
         # the PMLs of the layers of constant properties keep them (follow), the others extend the files
@@ -59,7 +61,7 @@ def write_model(d, cfg, lam, mu, rho, pml):
     elif pml == "copy":
         model.write_pml_copy(d)
     elif pml == "follow":
-        model.write_pml_materials(d, cfg, lam, mu, rho)
+        model.write_pml_materials(d, cfg, lam, mu, rho, ref)
     elif pml is not None:
         model.write_pml_materials(d, cfg, *pml)
 
@@ -257,7 +259,7 @@ class Problem:
         return os.path.join(self.cfg.workdir, tag, f"s{i}", kind)
 
     def _write_model(self, d, lam, mu, rho):
-        write_model(d, self.cfg, lam, mu, rho, self.pml)
+        write_model(d, self.cfg, lam, mu, rho, self.pml, (self.lam_ref, self.mu_ref, self.rho_ref))
 
     def write_inputs(self, d, i, grad):
         """input.spec, stations and source files of source i in d (they do not depend on the model)."""
