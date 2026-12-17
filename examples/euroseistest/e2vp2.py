@@ -132,8 +132,12 @@ class Basin:
 
 
 # Synthetic earthquakes added for the inversion tests (not in the archive): (x, y, elevation, strike), the
-# archive's mechanism otherwise
-EXTRA_SOURCES = [(-1500., 1200., -3000., 200.), (1600., -1000., -2500., 320.), (1200., 1500., -4000., 80.)]
+# archive's mechanism otherwise. After the first three, spread evenly over |x|, |y| < 2000 m, 2 to 4.5 km deep (Halton
+# sequence of bases 2, 3, 5, the strike in base 7, rounded)
+EXTRA_SOURCES = [(-1500., 1200., -3000., 200.), (1600., -1000., -2500., 320.), (1200., 1500., -4000., 80.),
+                 (0., -700., -4000., 50.), (-1000., 700., -3500., 100.), (1000., -1600., -3000., 150.),
+                 (-1500., -200., -2500., 210.), (500., 1100., -4400., 260.), (-500., -1100., -3900., 310.),
+                 (1500., 200., -3400., 10.), (-1800., 1600., -2900., 60.)]
 
 
 def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, station_step=500.,
@@ -146,7 +150,7 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
     these sediment elements on a grid of grid_h (default h / 2.5) horizontally and h / 10 vertically, up to the highest
     point of the meshed surface. dt for a Courant number of 0.5 at the largest Vp of each layer.
     relief=False: flat free surface at z = 0 (same sediments below it).
-    nsources: the archive's earthquake, then nsources - 1 of EXTRA_SOURCES.
+    nsources: the archive's earthquake, then nsources - 1 of EXTRA_SOURCES (12 at most).
     Stations every station_step on the surface, plus the vertical array of the archive (0, 10, 100, 1000 m
     below the epicentre). Source: the archive's earthquake (position, mechanism, Mw), with the analytic I2
     time function of e2vp (its stf.asc has an unknown unit), which peaks at 3 / fmax s: sim_time defaults
@@ -161,6 +165,7 @@ def config_3d(workdir, npz, fmax=0.5, half=3000., depth=6000., sim_time=None, st
     moves vertically), vertically all the GLL depths of the elements of the flat mesh (on the GLL points where the
     surface is flat, stretched by at most 1 + relief / topo_depth elsewhere), each interval of the first element below
     the surface and above it split in top_split (finer near the surface)."""
+    assert 1 <= nsources <= len(EXTRA_SOURCES) + 1, nsources
     basin = Basin(npz, half, relief=relief)
     topo = os.path.join(workdir, "topography.npz")
     os.makedirs(workdir, exist_ok=True)

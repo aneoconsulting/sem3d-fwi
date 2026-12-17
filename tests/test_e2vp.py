@@ -142,3 +142,12 @@ def test_source_weights():
     assert np.all(w[2, [0, 2, 3]] == 0.) and w[2, 1, 0] > 0.
     e = np.einsum("snc,sntc->s", w, d ** 2)
     assert np.isclose(e[2], e[0])
+
+
+def test_extra_sources():
+    """The synthetic earthquakes: inside the box, apart from one another and from the archive's at the epicentre."""
+    import e2vp2
+    p = np.array([(0., 0., -3000.)] + [s[:3] for s in e2vp2.EXTRA_SOURCES])
+    assert np.all(np.abs(p[:, :2]) <= 2000.) and np.all((p[:, 2] <= -2000.) & (p[:, 2] >= -4500.))
+    d = np.linalg.norm(p[:, None] - p[None], axis=2) + 1e9 * np.eye(len(p))
+    assert d.min() > 500.
