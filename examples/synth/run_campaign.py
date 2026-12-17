@@ -2,13 +2,14 @@
 different starting models, on the same stations, then a vote on stations held out of the inversions.
 
     python run_campaign.py [--graph local|armonik] [--members 2] [--niter 1] [--nsources 2] [--heldout 5]
-                           [--elite FRACTION --more 1] [--query]
+                           [--elite FRACTION --more 1 [--renew 2]] [--query]
 
 Member k starts from the homogeneous model with Vp and Vs changed by (k - (members - 1) / 2) * --spread
 (relative): the true model only builds the test case, as in run_synth. The last --heldout stations (of 25) get a zero
 weight in the inversions; the vote scores each member by the misfit of its last traces on them.
 --elite: after --niter iterations, the best fraction of the members (misfit of the inversions) go on for --more
-others, the vote bears on them. --query: query by committee, on which of the sources left out of --nsources the
+others, the vote bears on them. --renew: as many new members, drawn around the elite (Campaign.add_renewal), run for
+--niter + --more iterations and join the vote. --query: query by committee, on which of the sources left out of --nsources the
 members disagree most. With --graph armonik: ARMONIK_ENDPOINT, ARMONIK_PARTITION, and the semfwi worker image.
 """
 import argparse
@@ -37,6 +38,9 @@ def main():
     ap.add_argument("--step0", type=float, default=0.05)
     ap.add_argument("--elite", type=float, default=None, metavar="FRACTION")
     ap.add_argument("--more", type=int, default=1)
+    ap.add_argument("--explore", type=int, default=0, metavar="N",
+                    help="campaign: N other steps or directions tried with each iteration (semfwi.linesearch)")
+    ap.add_argument("--renew", type=int, default=0)
     ap.add_argument("--query", action="store_true")
     args = ap.parse_args()
 
@@ -63,11 +67,13 @@ def main():
         c = campaign.Campaign(g)
         for k in range(args.members):
             x0 = np.full(pb.size, (k - (args.members - 1) / 2) * args.spread)
-            c.add_member(f"m{k}", pb, x0, dict(niter=args.niter, step0=args.step0))
+            c.add_member(f"m{k}", pb, x0, dict(niter=args.niter, step0=args.step0, explore=args.explore))
         ids = dict(c.members)
         out = {}
         if args.elite is not None:
             out["selection"] = c.add_selection(pb, args.more, args.elite, w)
+            if args.renew:
+                c.add_renewal(args.renew, dict(niter=args.niter + args.more, step0=args.step0, explore=args.explore))
             ids.update(c.members)
         out["vote"] = c.add_vote(pb, 1. - w)
         if args.query:

@@ -4,7 +4,8 @@ Task kinds (payload["kind"]):
   eval : one source x one model: forward simulation, plus adjoint and kernels if grad (task.run_source).
          The worker writes the model from x itself. Output: the result of run_source (.npz), or
          {"error": message} for a failure caused by the model (failed simulation, non-physical model).
-  step : the line search of one member (semfwi.linesearch) after the evaluation of a model: J and the
+  step : the line search of one member (semfwi.linesearch) after the evaluation of a model (and, with its option
+         explore, those of models along other directions, at the same time): J and the
          gradient from the eval outputs (Problem.combine), then either the next model to evaluate (it
          submits its evals and the next step, which takes over its output) or the end of the member.
          Output: the member's result (pickle: status, x, J, history, xs, u = traces of x).
@@ -14,6 +15,8 @@ Task kinds (payload["kind"]):
          ceil(fraction n) members (the elite) go on for more iterations from their line-search state, the
          others stop. Outputs: JSON (scores, ranking, elite, cvar = mean score of the best fraction), then
          the result of each elite member, best first (given to its next step).
+  renew : new members, started from models drawn around the mean of given members (the elite) with their
+         spread, as the next generation of the cross-entropy method. Outputs: the result of each.
   query : query by committee, after the members: forward simulations of the candidate sources on the last
          model of each member, then the disagree task (takes over the output).
   disagree : the spread of the members' traces for each candidate source. Output: JSON (disagreement and
@@ -46,9 +49,13 @@ from . import armonik_io, linesearch, misfit, model, task
 from .runner import Runner, SimulationError
 
 VERSION = 4
-PRIORITY = dict(eval=1, step=2, vote=2, select=2, query=2, disagree=2)
+PRIORITY = dict(eval=1, step=2, vote=2, select=2, query=2, renew=2, disagree=2)
 # model files of a forward directory, written by the eval task: left out of the inputs of a source
 MODEL_FILES = ("Lambda.h5", "Mu.h5", "Rho.h5", "material.spec", "material.input")
+
+
+# what the payloads of one member have in common (Campaign._base), kept in its result for the tasks that go on from it
+BASE = ("version", "member", "problem", "mesh", "inputs", "dobs")
 
 
 # ---------------------------------------------------------------- tasks
@@ -103,22 +110,21 @@ def step_task(ctx):
     p = ctx.payload
     pb = load_problem(ctx, p)
     st = pickle.loads(ctx.get(p["state"]))
-    results = [armonik_io.decode_result(ctx.get(i)) for i in p["evals"]]
-    errors = [str(r["error"]) for r in results if "error" in r]
-    xe = st["xt"] if st["phase"] == "trial" else st["x"]
-    u = None
-    if errors:
-        outcome = "; ".join(errors)
-    else:
-        J, u, g = pb.combine(xe, results)
-        outcome = (J, g)
+    xe = [st["xt"] if st["phase"] == "trial" else st["x"], *(c["x"] for c in st.get("extra") or [])]
+    outcomes, us = [], []
+    for x, ids in zip(xe, [p["evals"], *p.get("extra", [])]):
+        results = [armonik_io.decode_result(ctx.get(i)) for i in ids]
+        errors = [str(r["error"]) for r in results if "error" in r]
+        J, u, g = (None, None, None) if errors else pb.combine(x, results)
+        outcomes.append("; ".join(errors) if errors else (J, g))
+        us.append(u)
     n = len(st["history"])
-    st, x = linesearch.advance(pb, st, outcome)
+    st, x = linesearch.advance(pb, st, outcomes[0], outcomes[1:])
     if len(st["history"]) > n:  # the model evaluated was accepted: its traces are those of the member
-        st["u"] = u
+        st["u"] = us[0 if st["pick"] is None else st["pick"] + 1]
     if x is None:
         out = dict(member=p["member"], status=st["phase"], x=st["x"], J=st["J"], history=st["history"],
-                   xs=st["xs"], u=st.get("u"), log=st.get("log", []), state=st)
+                   xs=st["xs"], u=st.get("u"), log=st.get("log", []), state=st, base={k: p[k] for k in BASE})
         ctx.send({ctx.outputs[0]: pickle.dumps(out)})
         return
     submit_evaluation(ctx, p, st, x, ctx.outputs[0])
@@ -158,12 +164,40 @@ def select_task(ctx):
     summary = dict(scores=scores, ranking=ranking, elite=elite, cvar=cvar(list(scores.values()), p["fraction"]))
     ctx.send({ctx.outputs[0]: json.dumps(summary).encode()})
     for name, out in zip(elite, ctx.outputs[1:]):
-        base = p["bases"][name]
+        base = results[name]["base"]
         st, x = linesearch.resume(pickle.loads(ctx.get(base["problem"])), results[name]["state"], p["niter"])
         if x is None:  # its line search had failed: nothing to continue
             ctx.send({out: pickle.dumps(results[name])})
         else:
             submit_evaluation(ctx, base, st, x, out)
+
+
+def draw_models(v, n, spread, rng):
+    """n vectors around the mean of the rows of v (k, size), with spread times their standard deviation and their
+    correlations: mean + spread sum_i xi_i (v_i - mean) / sqrt(k - 1), xi standard normal; in the span of v, so as
+    smooth as they are. Return them and the mean."""
+    mean = v.mean(axis=0)
+    xi = rng.standard_normal((n, len(v)))
+    return mean + spread * xi @ (v - mean) / np.sqrt(max(len(v) - 1, 1)), mean
+
+
+def renew_task(ctx):
+    p = ctx.payload
+    results = [pickle.loads(ctx.get(rid)) for rid in p["results"]]
+    pbs = [pickle.loads(ctx.get(r["base"]["problem"])) for r in results]
+    v = [pb.unknowns(r["x"]) for pb, r in zip(pbs, results)]
+    assert len({len(a) for a in v}) == 1, "members with different unknowns cannot be averaged"
+    new, mean = draw_models(np.stack(v), len(ctx.outputs), p["spread"], np.random.default_rng(p["seed"]))
+    for j, (name, out) in enumerate(zip(p["names"], ctx.outputs)):
+        pb, base = pbs[j % len(pbs)], results[j % len(pbs)]["base"]  # the settings of each parent in turn
+        dev = new[j] - mean
+        for _ in range(20):  # a draw that is not physical comes back towards the mean
+            x, _ = pb.bound(pb.from_unknowns(mean + dev))
+            if linesearch.physical(pb, x) is None:
+                break
+            dev = dev / 2
+        st, x = linesearch.start(x, p["opts"])
+        submit_evaluation(ctx, dict(base, member=name), st, x, out)
 
 
 def query_task(ctx):
@@ -172,7 +206,7 @@ def query_task(ctx):
     nsrc = len(p["inputs"])
     results = [pickle.loads(ctx.get(rid)) for rid in p["results"]]
     for r in results:
-        name, base = r["member"], p["bases"][r["member"]]
+        name, base = r["member"], r["base"]
         x = ctx.create({"x": armonik_io.encode_array(r["x"])})["x"]
         names = [f"{name}-query-{s}" for s in range(nsrc)]
         outs = ctx.reserve(names)
@@ -212,7 +246,7 @@ def disagree_task(ctx):
 
 
 KINDS = dict(eval=eval_task, step=step_task, vote=vote_task, select=select_task, query=query_task,
-             disagree=disagree_task)
+             renew=renew_task, disagree=disagree_task)
 
 
 def run_task(ctx, kinds=None):
@@ -228,15 +262,19 @@ def submit_evaluation(g, p, st, x, output):
     """Evals of every source of model x, and the step that follows them (output: the member's result)."""
     ids = g.create({"x": armonik_io.encode_array(x), "state": pickle.dumps(st)})
     nsrc = len(p["inputs"])
-    outs = g.reserve([f"{p['member']}-eval-{s}" for s in range(nsrc)])
-    evals = [outs[f"{p['member']}-eval-{s}"] for s in range(nsrc)]
-    common = dict(version=VERSION, problem=p["problem"])
-    tasks = [dict(payload=dict(common, kind="eval", mesh=p["mesh"], inputs=p["inputs"][s], dobs=p["dobs"][s],
-                               x=ids["x"], source=s, grad=True),
-                  deps=[p["problem"], p["mesh"], p["inputs"][s], p["dobs"][s], ids["x"]], outputs=[evals[s]])
-             for s in range(nsrc)]
-    step = dict(p, kind="step", state=ids["state"], evals=evals)
-    tasks.append(dict(payload=step, deps=[p["problem"], ids["state"], *evals, *p["dobs"]], outputs=[output]))
+    xids = [ids["x"], *(g.create({"x": armonik_io.encode_array(c["x"])})["x"] for c in st.get("extra") or [])]
+    tasks, evals = [], []
+    for k, xid in enumerate(xids):  # the trial, then the models explored with it
+        names = [f"{p['member']}-eval-{k}-{s}" for s in range(nsrc)]
+        outs = g.reserve(names)
+        evals.append([outs[n] for n in names])
+        tasks += [dict(payload=dict(version=VERSION, problem=p["problem"], kind="eval", mesh=p["mesh"], inputs=p["inputs"][s],
+                                    dobs=p["dobs"][s], x=xid, source=s, grad=True),
+                       deps=[p["problem"], p["mesh"], p["inputs"][s], p["dobs"][s], xid], outputs=[evals[k][s]])
+                  for s in range(nsrc)]
+    step = dict(p, kind="step", state=ids["state"], evals=evals[0], extra=evals[1:])
+    tasks.append(dict(payload=step, deps=[p["problem"], ids["state"], *(i for e in evals for i in e), *p["dobs"]],
+                      outputs=[output]))
     g.submit(tasks)
 
 
@@ -247,8 +285,8 @@ class Campaign:
         self.g = graph
         self._blobs = {}
         self.members = {}  # name -> result id; after a selection: the elite, best first, as "elite<round>-<rank>"
-        self.rounds = 0    # selections
-        self.bases = {}    # name -> payload common to its steps
+        self.rounds = 0    # selections and renewals
+        self.problems = []  # ids of the problems of the members
 
     def blob(self, data):
         h = hashlib.sha1(data).hexdigest()
@@ -282,7 +320,9 @@ class Campaign:
 
     def add_member(self, name, pb, x0, opts=None):
         """An inversion of pb from x0 (linesearch options opts); its result is self.members[name]."""
-        p = self.bases[name] = self._base(name, pb)
+        p = self._base(name, pb)
+        if p["problem"] not in self.problems:
+            self.problems.append(p["problem"])
         st, x = linesearch.start(x0, opts)
         out = self.g.reserve([f"{name}-result"])[f"{name}-result"]
         submit_evaluation(self.g, p, st, x, out)
@@ -313,12 +353,27 @@ class Campaign:
         independent of the choice."""
         self.rounds += 1
         names = [f"elite{self.rounds}-{i}" for i in range(elite_size(fraction, len(self.members)))]
-        payload, deps = self._scored("select", pb, weights, bases=self.bases, fraction=fraction, niter=niter)
+        payload, deps = self._scored("select", pb, weights, fraction=fraction, niter=niter)
         outs = self.g.reserve(["selection", *names])
-        deps = list(dict.fromkeys([*deps, *(b["problem"] for b in self.bases.values())]))
+        deps = list(dict.fromkeys([*deps, *self.problems]))
         self.g.submit([dict(payload=payload, deps=deps, outputs=[outs["selection"], *(outs[n] for n in names)])])
         self.members = {n: outs[n] for n in names}
         return outs["selection"]
+
+    def add_renewal(self, n, opts=None, spread=1., seed=0):
+        """n new inversions (linesearch options opts) started from models drawn around the mean of the members as they
+        end, with spread times their standard deviation (renew_task): after add_selection, the next generation from
+        the elite. They join self.members as "new<round>-<k>", so that the next selection compares them with the elite.
+        The unknowns of the members must be the same (Problem.unknowns), their start models and PMLs may differ."""
+        assert len(self.members) > 1, "no spread to draw from with a single member"
+        self.rounds += 1
+        names = [f"new{self.rounds}-{k}" for k in range(n)]
+        results = list(self.members.values())
+        outs = self.g.reserve(names)
+        payload = dict(version=VERSION, kind="renew", results=results, names=names, opts=opts or {}, spread=spread, seed=seed)
+        self.g.submit([dict(payload=payload, deps=[*results, *self.problems], outputs=[outs[k] for k in names])])
+        self.members.update(outs)
+        return names
 
     def add_query(self, candidates, weights=None):
         """Query by committee: candidates, a problem on the mesh and stations of the members whose sources are the
@@ -326,7 +381,7 @@ class Campaign:
         assert len(self.members) > 1, "a committee needs at least two members"
         inputs = [self._inputs(candidates, i, False) for i in range(len(candidates.cfg.sources))]
         results = list(self.members.values())
-        payload = dict(version=VERSION, kind="query", results=results, bases=self.bases,
+        payload = dict(version=VERSION, kind="query", results=results,
                        inputs=inputs, weights=None if weights is None else np.asarray(weights).tolist())
         out = self.g.reserve(["query"])["query"]
         self.g.submit([dict(payload=payload, deps=results, outputs=[out])])

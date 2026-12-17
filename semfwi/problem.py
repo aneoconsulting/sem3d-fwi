@@ -194,6 +194,18 @@ class Problem:
         blocks = {"a": a[self.mask] / a0[self.mask] - 1, "b": b[self.mask] / b0[self.mask] - 1}
         return np.concatenate([blocks[p] for p in self.active])
 
+    def unknowns(self, x):
+        """The unknowns in physical units, which do not depend on the reference model: those of two problems with the
+        same grid can be compared and averaged. Here lambda then mu on the inverted nodes."""
+        lam, mu, _ = self.to_model(x)
+        return np.concatenate([lam[self.mask], mu[self.mask]])
+
+    def from_unknowns(self, v):
+        """x of the unknowns v (unknowns)."""
+        lam, mu = self.fixed[0].copy(), self.fixed[1].copy()
+        lam[self.mask], mu[self.mask] = np.split(v, 2)
+        return self.to_x(lam, mu)
+
     def bound(self, x, frac=0.2):
         """x with mu >= frac mu_ref and lambda + 2 mu / 3 >= frac (lambda_ref + 2 mu_ref / 3) on every
         inverted node (projection: mu first, then lambda), and the number of nodes moved. A safety net
@@ -422,6 +434,14 @@ class InterfaceProblem(Problem):
 
     def to_x(self, lam, mu):
         raise NotImplementedError("the interface is not a function of (lambda, mu)")
+
+    def unknowns(self, x):
+        """The depths of the interface on the map nodes (m), then p."""
+        return np.concatenate([self.interface(x).ravel(), self.params(x) if self.k else np.zeros(0)])
+
+    def from_unknowns(self, v):
+        p = (v[self.n:] - self.p0) / self.pscale if self.k else np.zeros(0)
+        return np.concatenate([(v[:self.n] - self.h0.ravel()) / self.scale, p])
 
     def bound(self, x, frac=None):
         """x with 0 <= h <= hmax, and the number of map nodes moved (p is not bounded)."""

@@ -47,6 +47,12 @@ class Toy:
         one = np.ones_like(x)
         return one, one + x, one
 
+    def unknowns(self, x):
+        return 1. + x
+
+    def from_unknowns(self, v):
+        return v - 1.
+
     def write_inputs(self, d, i, grad):
         with open(os.path.join(d, "input.spec"), "w") as f:
             f.write(f"source {i}\n")
@@ -203,3 +209,65 @@ def test_query_by_committee(tmp_path):
     d, share = campaign.disagreement(u)
     assert np.isclose(d, 1. / 5.) and np.allclose(share, (0., 1., 0.))
     assert campaign.disagreement(u, np.array([[1.] * 3, [0.] * 3, [1.] * 3]))[0] == 0.
+
+
+def test_renewal_from_the_elite(tmp_path):
+    """New members around the mean of the elite, with its spread and in its span; they run as any member, next to the
+    elite in the next selection; a draw that is not physical (x < -0.9) comes back towards the mean."""
+    rng = np.random.default_rng(1)
+    v = rng.standard_normal((3, 5)) @ np.diag([1., 2., 0.1, 1., 0.]) + 4.
+    new, mean = campaign.draw_models(v, 20000, 0.5, np.random.default_rng(0))
+    assert np.allclose(mean, v.mean(axis=0)) and np.allclose(new.mean(axis=0), mean, atol=0.03)
+    assert np.allclose(np.cov(new.T), 0.25 * np.cov(v.T), atol=0.05)
+    assert np.linalg.matrix_rank(new - mean, tol=1e-9) == 2
+    pb = Toy(str(tmp_path / "w"))
+    g = campaign.LocalGraph(str(tmp_path / "scratch"), workers=3, kinds=KINDS)
+    c = campaign.Campaign(g)
+    opts = dict(niter=2, m=5, step0=0.5)
+    for k, a in enumerate((0., 0.5, -0.3, 1.2)):
+        c.add_member(f"m{k}", pb, np.full(pb.n, a), opts)
+    c.add_selection(pb, 1, 0.5)
+    names = c.add_renewal(3, opts, spread=30., seed=2)
+    assert names == ["new2-0", "new2-1", "new2-2"] and len(c.members) == 5
+    second = dict(c.members)
+    s = c.add_selection(pb, 1, 0.4)
+    q = c.add_query(pb)
+    g.wait([*second.values(), s, *c.members.values(), q])
+    s = json.loads(g.get(s))
+    assert set(names) < set(s["scores"]) and len(s["scores"]) == 5 and len(s["elite"]) == 2
+    assert json.loads(g.get(q))["members"] == s["elite"]
+    elite = np.stack([pickle.loads(g.get(second[f"elite1-{i}"]))["x"] for i in range(2)])
+    for n in names:
+        r = pickle.loads(g.get(second[n]))
+        x0 = r["xs"][0]
+        assert r["member"] == n and len(r["history"]) == 3 and r["history"][-1]["J"] < r["history"][0]["J"]
+        assert np.all(x0 > -0.9) and not np.allclose(x0, elite.mean(axis=0))
+    assert len({pickle.loads(g.get(second[n]))["history"][0]["J"] for n in names}) == 3
+
+
+@pytest.mark.parametrize("fail", [None, 0.8])
+def test_explored_directions(tmp_path, fail):
+    """explore: each iteration keeps the lowest J of the trial and of the models explored with it, its model and its
+    traces; the state goes through a selection."""
+    pb = Toy(str(tmp_path / "w"), fail=fail)
+    g = campaign.LocalGraph(str(tmp_path / "scratch"), workers=3, kinds=KINDS)
+    c = campaign.Campaign(g)
+    first = c.add_member("m0", pb, np.full(pb.n, 0.2), dict(niter=2, m=5, step0=0.02, explore=3))
+    s = c.add_selection(pb, 2, 1.)
+    g.wait([first, s, *c.members.values()])
+    r = c.result("elite1-0")
+    h = r["history"]
+    assert len(h) == 5 and h[1]["direction"] == "steepest x10" and h[1]["trials"] == 1
+    for a, b, x in zip(h, h[1:], r["xs"][1:]):
+        assert b["J"] < a["J"] and len(b["explored"]) <= 3
+        if b["trials"] == 1:
+            assert all(b["J"] <= e["J"] for e in b["explored"])
+        assert np.isclose(pb.evaluate(x, "")[0], b["J"])
+        chosen = [e for e in b["explored"] if e["direction"] == b["direction"]]
+        assert not chosen or (chosen[0]["J"] == b["J"] and chosen[0]["alpha"] == b["alpha"])
+    assert np.allclose(r["u"], pb.evaluate(r["x"], "")[1])
+    pb.b *= 0.1  # a minimum away from the non-physical models: every direction is explored
+    c = campaign.Campaign(g)
+    g.wait([c.add_member("m1", pb, np.zeros(pb.n), dict(niter=3, m=5, step0=0.02, explore=3))])
+    names = [[e["direction"] for e in v["explored"]] for v in c.result("m1")["history"][1:]]
+    assert names == [["steepest x3", "steepest x10", "steepest x0.3"]] + 2 * [["lbfgs x2", "steepest", "cg"]]

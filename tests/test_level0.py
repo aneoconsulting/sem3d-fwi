@@ -589,6 +589,23 @@ def test_interface_fit():
     assert np.allclose(pb.interface(pb.fit_interface(h + 1000.)), 400.)
 
 
+def test_unknowns():
+    """Problem.unknowns: physical units, the same for two problems of different reference models; from_unknowns undoes it."""
+    from semfwi.problem import Problem
+    pb = _interface_problem()
+    x = 0.1 * RNG.standard_normal(pb.size)
+    v = pb.unknowns(x)
+    assert np.array_equal(v, pb.interface(x).ravel()) and np.allclose(pb.from_unknowns(v), x)
+    cfg = Config(workdir="/nonexistent")
+    one = np.ones(cfg.grid.shape)
+    for param in ("lame", "kg", "vel"):
+        p1, p2 = (Problem(cfg, None, None, f * cfg.lam0 * one, f * cfg.mu0 * one, cfg.rho0 * one, param=param) for f in (1., 1.1))
+        x = 0.1 * RNG.standard_normal(p1.size)
+        y = p2.from_unknowns(p1.unknowns(x))
+        assert np.allclose(p1.from_unknowns(p1.unknowns(x)), x) and not np.allclose(y, x)
+        assert np.allclose(p2.to_model(y)[0][p2.mask], p1.to_model(x)[0][p1.mask])
+
+
 def test_bound():
     """Problem.bound: mu >= 0.2 mu_ref, then lambda + 2 mu / 3 >= 0.2 (lambda_ref + 2 mu_ref / 3); the
     other nodes and a model within the bounds are left unchanged."""
