@@ -45,15 +45,41 @@ Below, `RUN=examples/euroseistest/adastra/run.slurm`.
    sbatch --nodes=1 --time=12:00:00 $RUN gradcheck --fmax 2 --bedrock f1_t24 --nsources 1 --h 1e-3 -0.001
    ```
 
-3. The convergence with the mesh at 0.75 and 1 Hz (7 GLL at 0.75 Hz did not fit in 7.6 GB): the current mesh, then the
-   reference.
+3. The convergence with the mesh at 0.75 and 1 Hz (7 GLL at 0.75 Hz did not fit in 7.6 GB), on 8-node then 27-node
+   elements: every run with the PMLs of the reference (4 elements), so that the difference is that of the mesh alone,
+   then the current PMLs (3 elements).
 
    ```bash
    for f in 0.75 1; do
-     sbatch --nodes=1 --time=01:00:00 $RUN forward --fmax $f --npml 3
      sbatch --nodes=1 --time=04:00:00 $RUN forward --fmax $f --npml 4 --ngll 7
+     sbatch --nodes=1 --time=01:00:00 $RUN forward --fmax $f --npml 4
+     sbatch --nodes=1 --time=01:00:00 $RUN forward --fmax $f --npml 4 --hex27
+     sbatch --nodes=1 --time=01:00:00 $RUN forward --fmax $f --npml 3
+   done
+   # once they are done, source env.sh, then (a few seconds, on a login node)
+   for f in 0.75 1; do
+     (cd examples/euroseistest && python run_e2vp3d.py compare --ref f${f}_npml4_g7 --tags f${f}_npml4 f${f}_npml4_h27 f${f}_npml3)
    done
    ```
+
+   At 0.5 Hz: 0.67 % on all the traces and 2.2 % at the worst station for the current mesh, the same with 27 nodes.
+
+3b. The PMLs and the simulated time at 1 then 2 Hz, over 24 s: 2, 3, 4 and 6 elements (the width of an element is
+   125 m / fmax, so a number of elements is the same width in wavelengths at every frequency). `compare` splits the
+   traces at 12 s: before, the error of each PML against the widest; after, whether it grows (`late_peak` above 1:
+   in November the widest PMLs grew after 14 s at 2 Hz); `late_energy` is the part of the energy after 12 s.
+
+   ```bash
+   for f in 1 2; do
+     for n in 2 3 4 6; do sbatch --nodes=1 --time=06:00:00 $RUN forward --fmax $f --time 24 --npml $n; done
+   done
+   for f in 1 2; do
+     (cd examples/euroseistest && python run_e2vp3d.py compare --ref f${f}_t24_npml6 --tags f${f}_t24 f${f}_t24_npml3 f${f}_t24_npml4)
+   done
+   ```
+
+   At 0.5 Hz: 0.3 % of the energy after 12 s, and 3 elements of PML at 0.39 % of 4.
+
 
 4. The same inversion on 27-node elements and on the GLL parameter grid, at 0.5 Hz:
 

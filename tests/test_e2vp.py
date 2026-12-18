@@ -10,6 +10,10 @@ import e2vp  # noqa: E402
 import e2vp2  # noqa: E402
 
 
+
+def RNG_PERM(n):
+    return np.random.default_rng(1).permutation(n)
+
 def test_moment_tensor():
     """Vertical strike-slip: Mxx = -Myy = M0 sin 2 phi, Mxy = M0 cos 2 phi (x east, y north), no vertical
     term; scalar moment sqrt(sum Mij^2 / 2) = M0 for any double couple."""
@@ -109,6 +113,45 @@ def test_profile_basis():
     assert np.allclose(k @ phi, 300. + 1.25 * depth)
     assert np.allclose(np.array([300., 1.25]) @ r.profile_basis(depth, "interface-v0g"), 300. + 1.25 * depth)
     assert np.array_equal(r.knots(dict(zk=np.array(r.ZK), vsk=p)), p)
+
+
+def test_heldout_stations():
+    """run_e2vp3d.heldout_stations: the 12 stations of the vote on the 11 x 11 grid, 4 x 3 spread over it, none on the
+    edges (the first choice, evenly spaced indices, put them all on two edges); n stations, each once, in any order."""
+    import run_e2vp3d as r
+    g = np.arange(-2500., 2501., 500.)
+    X, Y = np.meshgrid(g, g)
+    xy = np.c_[X.ravel(), Y.ravel()]
+    for order in (np.arange(len(xy)), RNG_PERM(len(xy))):
+        sel = xy[order][r.heldout_stations(xy[order], 12)]
+        assert sorted(map(tuple, sel)) == sorted((x, y) for x in (-1500., 0., 1500.) for y in (-2000., -500., 500., 2000.))
+    for n in (1, 5, 7, 30):
+        i = r.heldout_stations(xy, n)
+        assert len(set(i)) == n
+    assert np.allclose(xy[r.heldout_stations(xy, 1)], [[0., 0.]])
+
+
+def test_compare_traces():
+    """run_e2vp3d.compare_traces: 0 for the same run on another time step; a difference after split only in the second
+    window; the energy after split; late_peak above 1 for an amplitude that grows at the end, not for a permanent offset."""
+    import run_e2vp3d as r
+    st = np.zeros((2, 3))
+    t = np.arange(2400) * 0.01 + 0.01
+    pulse = np.exp(-((t - 4.) / .5) ** 2)
+    u = np.zeros((2, t.size, 3))
+    u[..., 0] = pulse + np.tanh(t - 4.)  # a pulse, then a permanent offset
+    ref = dict(u=u, dt=0.01, stations=st)
+    t2 = np.arange(4800) * 0.005 + 0.005
+    u2 = np.zeros((2, t2.size, 3))
+    u2[..., 0] = np.exp(-((t2 - 4.) / .5) ** 2) + np.tanh(t2 - 4.)
+    c = r.compare_traces(ref, dict(u=u2, dt=0.005, stations=st), 12.)
+    assert c["0-12 s"]["glob"] < 1e-3 and c["12 s-end"]["glob"] < 1e-3 and c["late_peak"] < .1
+    late = u.copy()
+    late[1, t > 20., 2] += np.sin(5. * t[t > 20.]) * (t[t > 20.] - 20.)
+    c = r.compare_traces(ref, dict(u=late, dt=0.01, stations=st), 12.)
+    assert c["0-12 s"]["glob"] == 0. and c["12 s-end"]["glob"] > 0. and c["12 s-end"]["station"] == 1
+    assert c["late_peak"] > 1.
+    assert 0. < r.compare_traces(ref, ref, 12.)["late_energy"] < 1e-6 < r.compare_traces(ref, ref, 4.)["late_energy"]
 
 
 def test_resample():

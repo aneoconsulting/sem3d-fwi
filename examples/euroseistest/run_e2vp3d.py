@@ -18,6 +18,7 @@
     python run_e2vp3d.py jmap --fmax 0.75 --bedrock f1_t24_truth   # J of that map
     python run_e2vp3d.py bedmap --bedrock f1_t24 --truth --knots --fmax 0.75 --tag f1_t24_truthpw   # and the best knots
     python run_e2vp3d.py jswap --fmax 0.5 --swap vp   # J of the true model with one fixed part of --param interface
+    python run_e2vp3d.py compare --ref f0.5_npml4_g7 --tags f0.5_npml4 f0.5_npml3   # mesh and PML convergence, before and after 12 s
     python run_e2vp3d.py campaign --param interface --bedrocks f1_t24 f1_t24_mean --pmls 2,10 3,10 4,10   # PMLs x starts, a vote
 
 forward: one simulation, traces and timing saved in forward_f<fmax>[_t<time>][_flat][_rock].npz. site: ratio of the
@@ -269,6 +270,45 @@ def forward(args):
     np.savez(f"{ROOT}/forward_{tag}.npz", u=u, stations=np.array(cfg.stations), dt=cfg.dt, elapsed=el)
 
 
+def compare_traces(ref, other, split):
+    """Two runs of forward (their npz loaded), other interpolated linearly on the time grid of ref (sample k at (k + 1) dt)
+    over the time they share. For the windows before and after split (s): the relative L2 difference of all the traces
+    (global) and of the worst station (worst, its index); the part of the energy of the velocity of ref after split
+    (late_energy); and for other, the peak of its velocity in its last quarter over that of the rest (late_peak: above 1, the amplitude
+    grows at the end, as the PMLs of 2 Hz did after 14 s in November)."""
+    t_ref = (np.arange(ref["u"].shape[1]) + 1) * float(ref["dt"])
+    t = (np.arange(other["u"].shape[1]) + 1) * float(other["dt"])
+    assert np.allclose(ref["stations"], other["stations"]), "not the same stations"
+    k = t_ref <= min(t[-1], t_ref[-1])
+    ur = ref["u"][:, k]
+    ui = np.stack([np.stack([np.interp(t_ref[k], t, tr[:, c]) for c in range(3)], -1) for tr in other["u"]])
+    out = {}
+    for name, w in ((f"0-{split:g} s", t_ref[k] <= split), (f"{split:g} s-end", t_ref[k] > split)):
+        if not w.any():
+            continue
+        num, den = ((a[:, w] ** 2).sum((1, 2)) for a in (ui - ur, ur))
+        rel = np.sqrt(num / den)
+        out[name] = dict(glob=float(np.sqrt(num.sum() / den.sum())), worst=float(rel.max()), station=int(rel.argmax()))
+    e = (np.diff(ref["u"], axis=1) ** 2).sum((0, 2))
+    out["late_energy"] = float(e[t_ref[1:] > split].sum() / e.sum())
+    a = np.abs(np.diff(other["u"], axis=1)).max((0, 2))  # in velocity: the permanent offset of u is no growth
+    q = 3 * len(a) // 4
+    out["late_peak"] = float(a[q:].max() / a[:q].max())
+    return out
+
+
+def compare(args):
+    """compare_traces of forward_<tag>.npz for each --tags against forward_<--ref>.npz, split at --split; compare_<ref>.json."""
+    ref = np.load(f"{ROOT}/forward_{args.ref}.npz")
+    rows = {}
+    for tag in args.tags:
+        d = np.load(f"{ROOT}/forward_{tag}.npz")
+        rows[tag] = dict(elapsed=float(d["elapsed"]), **compare_traces(ref, d, args.split))
+        print(tag, json.dumps(rows[tag]), flush=True)
+    with open(f"{ROOT}/compare_{args.ref}.json", "w") as f:
+        json.dump(rows, f, indent=1)
+
+
 def column(basin, x=0., y=0., slab=2.):
     """Layers (th, vp, vs, rho) of the column at (x, y) down to the bedrock, in slab m slices, and the
     bedrock (vp, vs, rho)."""
@@ -326,7 +366,7 @@ def observed(args, work):
     n = "" if args.nprocs == 4 else f"_n{args.nprocs}"
     cfg, basin = e2vp2.config_3d(work, NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, grid_kind=args.grid,
                                  top_split=args.top_split, station_step=args.station_step)
-    cfg = dataclasses.replace(cfg, mesh_hex27=args.hex27)
+    cfg = dataclasses.replace(cfg, mesh_hex27=args.hex27, misfit_quantity=args.misfit)
     data, _ = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{n}", NPZ, fmax=args.fmax,
                               nsources=args.nsources, nprocs=args.nprocs, station_step=args.station_step)
     lam_t, mu_t, rho = true_model(cfg, basin)
@@ -375,7 +415,8 @@ def gradcheck(args):
     1 m/s) and g alone (5e-3 /s); interface-pw: then the Vs of each knot alone (h = 1e-2: 1 m/s)."""
     tag = (f"f{args.fmax:g}" + ("" if args.param == "kg" else f"_{args.param}") + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
            + ("" if args.nsources == 3 else f"_s{args.nsources}") + station_tag(args) + ("_h27" if args.hex27 else "")
-           + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}"))
+           + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
+           + ("" if args.misfit == "displacement" else f"_{args.misfit}"))
     pb, _, basin = make_problem(args, f"{ROOT}/gradcheck_{tag}")
     x = np.zeros(pb.size)
     J0, _, g = pb.evaluate(x, "x0")
@@ -455,7 +496,7 @@ def psf(args):
 
 def invert(args):
     work = (f"{ROOT}/invert_f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}_z{ZSTEP}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
-            + ("" if args.nprocs == 4 else f"_n{args.nprocs}"))
+            + ("" if args.nprocs == 4 else f"_n{args.nprocs}") + ("" if args.misfit == "displacement" else f"_{args.misfit}"))
     truth = {}
 
     def mk(si, pn):
@@ -577,10 +618,30 @@ def source_weights(stations, nquake, forces, mask, d, radius):
     return w
 
 
+def heldout_stations(xy, n):
+    """Indices of n stations of xy (nsta, 2) spread over their bounding box: the cells of an a x b partition of the box
+    (a, b as close as the aspect of the box allows, a b >= n; the n cells nearest the centre if a b > n), and in each
+    the station nearest its centre, a station taken once."""
+    xy = np.asarray(xy, float)[:, :2]
+    lo, hi = xy.min(0), xy.max(0)
+    ext = np.maximum(hi - lo, 1e-9)
+    a = max(1, int(round(np.sqrt(n * ext[0] / ext[1]))))
+    b = int(np.ceil(n / a))
+    cx, cy = np.meshgrid(lo[0] + (np.arange(a) + .5) * ext[0] / a, lo[1] + (np.arange(b) + .5) * ext[1] / b)
+    cells = np.c_[cx.ravel(), cy.ravel()]
+    cells = cells[np.argsort(np.linalg.norm(cells - (lo + hi) / 2, axis=1), kind="stable")[:n]]
+    out = []
+    for c in cells:
+        d = np.linalg.norm(xy - c, axis=1)
+        d[out] = np.inf
+        out.append(int(np.argmin(d)))
+    return sorted(out)
+
+
 def run_campaign(args):
     """Inversions of --param from each start map of --bedrocks with each PML configuration of --pmls
     (npml,apow[,growth]), as one task graph (semfwi.campaign), then a vote: the misfit of their last traces on
-    --heldout surface stations, zero weight in the inversions. The sources: --nsources earthquakes, then a vertical
+    --heldout surface stations spread over the grid (heldout_stations), zero weight in the inversions. The sources: --nsources earthquakes, then a vertical
     force at each (x,y) of --forces, without the stations within --force-radius and weighing as much as the first
     earthquake (source_weights). The data are those of the true model with PMLs of --data-npml elements and
     --data-ngll GLL points (more precise than every member, so that no member shares their PML or mesh error),
@@ -598,7 +659,7 @@ def run_campaign(args):
     pname = {p: f"pml{p[0]:g}-{p[1]:g}" + ("" if p[2] == 1. else f"-g{p[2]:g}") for p in pmls}
     tag = (f"f{args.fmax:g}_s{args.nsources}{station_tag(args)}{fname}_{args.param}_" + "+".join(args.bedrocks) + "_" + "+".join(pname.values())
            + ("_h27" if args.hex27 else "") + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
-           + f"_h{args.heldout}" + ("" if args.elite is None else f"_elite{args.elite:g}-{args.more}")
+           + ("" if args.misfit == "displacement" else f"_{args.misfit}") + f"_hs{args.heldout}" + ("" if args.elite is None else f"_elite{args.elite:g}-{args.more}")
            + (f"_renew{args.renew}" if args.renew else "") + (f"_explore{args.explore}" if args.explore else ""))
     work = f"{ROOT}/campaign_{tag}"
     data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{fname}_npml{args.data_npml}_g{args.data_ngll}",
@@ -607,7 +668,7 @@ def run_campaign(args):
     dref = problem.observed(data, Runner(data), data.workdir, *true_model(data, basin), pml="follow")
     nsurf = len(data.stations) - 3  # the surface grid, then the vertical array (always in the inversions)
     held = np.zeros((len(data.stations), 3))
-    held[np.round(np.linspace(0, nsurf - 1, args.heldout)).astype(int)] = 1.
+    held[heldout_stations(np.array(data.stations)[:nsurf], args.heldout)] = 1.
     w = source_weights(data.stations, args.nsources, forces, 1. - held, dref, args.force_radius)
     wvote = source_weights(data.stations, args.nsources, forces, held, dref, args.force_radius)
     members = {}
@@ -615,7 +676,8 @@ def run_campaign(args):
         cfg, basin = e2vp2.config_3d(f"{work}/{pname[p]}", NPZ, fmax=args.fmax, nsources=args.nsources,
                                      nprocs=args.nprocs, npml=int(p[0]), forces=forces, grid_kind=args.grid,
                                      top_split=args.top_split, station_step=args.station_step)
-        cfg = dataclasses.replace(cfg, pml_apow=p[1], pml_growth=p[2], mesh_hex27=args.hex27, weights=w.tolist())
+        cfg = dataclasses.replace(cfg, pml_apow=p[1], pml_growth=p[2], mesh_hex27=args.hex27, weights=w.tolist(),
+                                  misfit_quantity=args.misfit)
         dobs = resample(dref, data.dt, cfg.dt, cfg.nt)
         rho = true_model(cfg, basin)[2]  # the density is not inverted (make_problem)
         for b in args.bedrocks:
@@ -665,7 +727,7 @@ def run_campaign(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("prepare", "forward", "site", "bedrock", "gradcheck", "invert", "psf", "bedmap", "jmap", "jswap", "campaign"))
+    ap.add_argument("what", choices=("prepare", "forward", "site", "bedrock", "gradcheck", "invert", "psf", "bedmap", "jmap", "jswap", "campaign", "compare"))
     ap.add_argument("--fmax", type=float, default=0.5)
     ap.add_argument("--flat", action="store_true", help="forward: flat free surface")
     ap.add_argument("--rock", action="store_true", help="forward: sediments replaced by rock")
@@ -703,6 +765,8 @@ def main():
     ap.add_argument("--bedrocks", nargs="+", metavar="TAG", help="campaign: the start maps, bedrock_TAG.npz")
     ap.add_argument("--pmls", nargs="+", default=["2,10"], metavar="NPML,APOW", help="campaign: the PML configurations")
     ap.add_argument("--heldout", type=int, default=12, help="campaign: surface stations of the vote, out of the inversions")
+    ap.add_argument("--misfit", choices=("displacement", "velocity"), default="displacement",
+                    help="gradcheck, invert, campaign: quantity compared by J (Config.misfit_quantity)")
     ap.add_argument("--forces", nargs="*", default=[], metavar="X,Y", help="campaign: vertical surface forces after the earthquakes")
     ap.add_argument("--force-radius", type=float, default=750., help="campaign: stations within it out of the misfit of a force")
     ap.add_argument("--elite", type=float, default=None, metavar="FRACTION",
@@ -716,13 +780,16 @@ def main():
     ap.add_argument("--data-npml", type=int, default=4, help="campaign: PML elements of the data")
     ap.add_argument("--data-ngll", type=int, default=7, help="campaign: GLL points of the data")
     ap.add_argument("--graph", choices=("local", "armonik"), default="local", help="campaign: where the task graph runs")
+    ap.add_argument("--ref", metavar="TAG", help="compare: the reference run, forward_TAG.npz")
+    ap.add_argument("--tags", nargs="+", default=[], metavar="TAG", help="compare: the runs compared to --ref")
+    ap.add_argument("--split", type=float, default=12., help="compare: the time (s) between the two windows")
     ap.add_argument("--ngll", type=int, default=5, help="forward: GLL points per direction of each element")
     args = ap.parse_args()
     os.makedirs(ROOT, exist_ok=True)
     if args.what == "prepare":
         e2vp2.prepare(NPZ)
     else:
-        {"forward": forward, "site": site, "bedrock": bedrock, "gradcheck": gradcheck, "invert": invert, "psf": psf, "bedmap": bedmap, "jmap": jmap, "jswap": jswap, "campaign": run_campaign}[args.what](args)
+        {"forward": forward, "site": site, "bedrock": bedrock, "gradcheck": gradcheck, "invert": invert, "psf": psf, "bedmap": bedmap, "jmap": jmap, "jswap": jswap, "campaign": run_campaign, "compare": compare}[args.what](args)
 
 
 if __name__ == "__main__":
