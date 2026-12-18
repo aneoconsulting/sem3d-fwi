@@ -73,10 +73,8 @@ def _is_graph_task(payload):
 def process(task_handler):
     from armonik.common import Output
     logger = logging.getLogger("semfwi")
-    if len(task_handler.expected_results) != 1:
-        return Output(f"one output expected, {len(task_handler.expected_results)} received")
     os.makedirs(SCRATCH, exist_ok=True)
-    if _is_graph_task(task_handler.payload):  # a task of the graph of semfwi.campaign
+    if _is_graph_task(task_handler.payload):  # a task of the graph of semfwi.campaign (select: several outputs)
         from .armonik_graph import ArmoniKContext
         try:
             campaign.run_task(ArmoniKContext(task_handler, SCRATCH))
@@ -84,6 +82,8 @@ def process(task_handler):
             logger.warning(f"task {task_handler.task_id} failed: {e}")
             return Output(f"{type(e).__name__}: {e}")
         return Output()
+    if len(task_handler.expected_results) != 1:
+        return Output(f"one output expected, {len(task_handler.expected_results)} received")
     with tempfile.TemporaryDirectory(dir=SCRATCH) as w:
         try:
             out = compute(task_handler.payload, task_handler.data_dependencies, w)

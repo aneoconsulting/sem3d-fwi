@@ -37,6 +37,26 @@ def test_cost_and_residual():
     assert np.isclose(fd, dt * np.sum(misfit.residual(u, d) * du))
 
 
+def test_velocity_cost_and_residual():
+    u, d = RNG.standard_normal((2, 3, 40, 3))
+    dt = 2e-3
+    w = RNG.random((3, 3))
+    # J on the backward difference of u - d, the traces starting at rest
+    v = np.diff(u - d, axis=1, prepend=0.) / dt
+    assert np.isclose(misfit.cost(u, d, dt, w, "velocity"), 0.5 * dt * np.sum(w[:, None, :] * v ** 2))
+    # its derivative with respect to u: residual * dt
+    du = RNG.standard_normal(u.shape)
+    h = 1e-6
+    fd = (misfit.cost(u + h * du, d, dt, w, "velocity") - misfit.cost(u - h * du, d, dt, w, "velocity")) / (2 * h)
+    assert np.isclose(fd, dt * np.sum(misfit.residual(u, d, w, "velocity", dt) * du))
+    # a permanent offset after the waves: J in displacement grows with the simulated time, not J in velocity
+    r = np.zeros((1, 80, 3))
+    r[:, 20:] = 1.
+    for q, grows in (("displacement", True), ("velocity", False)):
+        J40, J80 = (misfit.cost(r[:, :n], 0. * r[:, :n], dt, quantity=q) for n in (40, 80))
+        assert (J80 > 1.5 * J40) == grows and J80 > 0.
+
+
 def test_weighted_cost_and_residual():
     u, d = RNG.standard_normal((2, 3, 40, 3))
     dt = 2e-3

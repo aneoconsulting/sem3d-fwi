@@ -135,7 +135,7 @@ def member_scores(ctx, p):
     pb = load_problem(ctx, p)
     w = None if p["weights"] is None else np.asarray(p["weights"])
     results = {r["member"]: r for r in (pickle.loads(ctx.get(rid)) for rid in p["results"])}
-    return results, {n: float(misfit.cost(r["u"], pb.dobs, pb.cfg.dt, w)) for n, r in results.items()}
+    return results, {n: float(misfit.cost(r["u"], pb.dobs, pb.cfg.dt, w, pb.cfg.misfit_quantity)) for n, r in results.items()}
 
 
 def vote_task(ctx):

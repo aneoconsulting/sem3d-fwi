@@ -35,7 +35,7 @@ class Toy:
         self.b = rng.standard_normal((nsrc, 4)) * 3
         self.n, self.size, self.active, self.fail = n, n, ("b",), fail
         self.scaling, self.basis, self.nsim, self.pml = None, None, 0, None
-        self.cfg = SimpleNamespace(workdir=workdir, sources=list(range(nsrc)), dt=1.)
+        self.cfg = SimpleNamespace(workdir=workdir, sources=list(range(nsrc)), dt=1., misfit_quantity="displacement")
         self.runner, self.backend = ToyRunner(workdir), None
         self.dobs = np.zeros((nsrc, 4))
 
@@ -271,3 +271,18 @@ def test_explored_directions(tmp_path, fail):
     g.wait([c.add_member("m1", pb, np.zeros(pb.n), dict(niter=3, m=5, step0=0.02, explore=3))])
     names = [[e["direction"] for e in v["explored"]] for v in c.result("m1")["history"][1:]]
     assert names == [["steepest x3", "steepest x10", "steepest x0.3"]] + 2 * [["lbfgs x2", "steepest", "cg"]]
+
+
+def test_worker_accepts_graph_tasks_with_several_outputs(monkeypatch, tmp_path):
+    """select sends one output per member of the elite plus one: the worker must not refuse it."""
+    pytest.importorskip("armonik")
+    from semfwi import armonik_worker
+    ran = []
+    monkeypatch.setattr(armonik_worker, "SCRATCH", str(tmp_path))
+    monkeypatch.setattr(campaign, "run_task", lambda ctx: ran.append(ctx))
+    monkeypatch.setattr("semfwi.armonik_graph.ArmoniKContext", lambda handler, scratch: handler)
+    graph = SimpleNamespace(payload=json.dumps({"kind": "select"}).encode(), expected_results=["a", "b", "c"], task_id="t")
+    assert armonik_worker.process(graph).success and ran == [graph]
+    source = SimpleNamespace(payload=b"{}", expected_results=["a", "b", "c"], task_id="t")
+    out = armonik_worker.process(source)
+    assert not out.success and "one output expected" in out.error

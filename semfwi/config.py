@@ -122,6 +122,8 @@ class Config:
     # Misfit weights, one per station and component (nsta x 3), or one set per source (nsrc x nsta x 3);
     # None: all 1 (misfit.cost)
     weights: list = None
+    # Quantity compared by the misfit: "displacement" or "velocity" (misfit.cost)
+    misfit_quantity: str = "displacement"
     # Radius (m) of the taper of the gradient around the point sources (model.source_taper): 0 at the
     # source, back to 1 at this distance; 0: none
     source_taper: float = 0.

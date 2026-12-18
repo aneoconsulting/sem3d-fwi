@@ -309,7 +309,7 @@ class Problem:
         """J(x), traces u (nsrc, nsta, nt, 3) and grad J(x) (None if grad is false) from the results of
         task.run_source of every source, in source order (evaluate, or the step tasks of semfwi.campaign)."""
         u = np.stack([r["u"] for r in results])
-        J = misfit.cost(u, self.dobs, self.cfg.dt, self.cfg.weights)
+        J = misfit.cost(u, self.dobs, self.cfg.dt, self.cfg.weights, self.cfg.misfit_quantity)
         if not grad:
             return J, u, None
         gl = sum(r["gl"] for r in results)
@@ -339,6 +339,8 @@ class Problem:
             h.update(json.dumps([d["adjoint"], d["receiver_grid"]]).encode())
             if d["weights"] is not None:  # keeps the keys of the results computed without weights
                 h.update(json.dumps(d["weights"]).encode())
+            if d["misfit_quantity"] != "displacement":  # same: the keys of the results in displacement
+                h.update(d["misfit_quantity"].encode())
         return h.hexdigest()
 
     def _cached(self, tag, i, key):

@@ -61,7 +61,7 @@ def run_source(cfg, runner, dfwd, dadj, dobs, grad, source):
 def _adjoint(cfg, runner, dfwd, dadj, dobs, u, w):
     """Adjoint simulation and kernels projected on the grid: dict(gl, gm, ...); w: misfit weights of the source."""
     prepare_adjoint(dadj, dfwd)
-    tau, hist = misfit.adjoint_history(misfit.residual(u, dobs, w), cfg.dt)
+    tau, hist = misfit.adjoint_history(misfit.residual(u, dobs, w, cfg.misfit_quantity, cfg.dt), cfg.dt)
     srcs = sem_io.write_adjoint_sources(dadj, cfg, tau, hist)
     if any(fn.startswith("disp.") for fn in os.listdir(f"{dfwd}/strain")):
         # the forward simulation wrote displacements (strain_mode = 1): SEM3D computes the kernels
