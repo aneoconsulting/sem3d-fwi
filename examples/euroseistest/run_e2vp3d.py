@@ -14,11 +14,14 @@
     python run_e2vp3d.py psf --bedrock f1_t24 --at 500 -500   # ... under the station (500, -500)
     python run_e2vp3d.py bedmap --bedrock f1_t24 --from invert_f0.5_s3_interface_z4_bedrock-f1_t24/x010.npy --tag f1_t24_if05
     python run_e2vp3d.py bedmap --bedrock f1_t24 --mean --tag f1_t24_mean   # bedrock_<tag>.npz, a start for --bedrock <tag>
-    python run_e2vp3d.py bedmap --bedrock f1_t24 --truth --fmax 0.75 --tag f1_t24_truth   # the best map of the true bedrock
+    python run_e2vp3d.py bedmap --bedrock f1_t24 --truth --fmax 0.75 --tag f1_t24_truth   # the projection of the true bedrock (least squares in depth)
     python run_e2vp3d.py jmap --fmax 0.75 --bedrock f1_t24_truth   # J of that map
     python run_e2vp3d.py bedmap --bedrock f1_t24 --truth --knots --fmax 0.75 --tag f1_t24_truthpw   # and the best knots
     python run_e2vp3d.py jswap --fmax 0.5 --swap vp   # J of the true model with one fixed part of --param interface
     python run_e2vp3d.py compare --ref f0.5_npml4_g7 --tags f0.5_npml4 f0.5_npml3   # mesh and PML convergence, before and after 12 s
+    python run_e2vp3d.py sensors --param interface --bedrock f1_t24 --station-step 250 --nsources 1 --nsel 24   # stations chosen
+    python run_e2vp3d.py invert --param interface --bedrock f1_t24 --station-step 250 --nsources 1 --stations sensors_<tag>.json:dopt
+    python run_e2vp3d.py score --param interface --bedrock f1_t24 --station-step 250 --nsources 1 --stations sensors_<tag>.json:heldout --iterates <x###.npy> ...
     python run_e2vp3d.py campaign --param interface --bedrocks f1_t24 f1_t24_mean --pmls 2,10 3,10 4,10   # PMLs x starts, a vote
 
 forward: one simulation, traces and timing saved in forward_f<fmax>[_t<time>][_flat][_rock].npz. site: ratio of the
@@ -66,7 +69,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2vp  # noqa: E402
 import e2vp2  # noqa: E402
-from semfwi import inversion, problem, sem_io  # noqa: E402
+from semfwi import design, inversion, misfit, problem, sem_io  # noqa: E402
 from semfwi.config import RUNS_DIR  # noqa: E402
 from semfwi.runner import Runner  # noqa: E402
 
@@ -361,12 +364,29 @@ def station_tag(args):
     return "" if args.station_step == 500. else f"_st{args.station_step:g}"
 
 
+def station_weights(args, nsta):
+    """Misfit weights of --stations FILE:SET (a set of stations of the json of the sensors command, relative to ROOT):
+    1 on its stations, 0 elsewhere; None without --stations."""
+    if not args.stations:
+        return None
+    fn, key = args.stations.rsplit(":", 1)
+    d = json.load(open(os.path.join(ROOT, fn)))
+    assert d["nsta"] == nsta, (d["nsta"], nsta)
+    w = np.zeros((nsta, 3))
+    w[d["sets"][key]] = 1.
+    return w.tolist()
+
+
+def stations_tag(args):
+    return "" if not args.stations else "_" + os.path.basename(args.stations).replace(".json", "").replace(":", "-")
+
+
 def observed(args, work):
     """cfg and basin of a problem in work, the data of the true model on its grid, and that model (lambda, mu, rho)."""
     n = "" if args.nprocs == 4 else f"_n{args.nprocs}"
     cfg, basin = e2vp2.config_3d(work, NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, grid_kind=args.grid,
                                  top_split=args.top_split, station_step=args.station_step)
-    cfg = dataclasses.replace(cfg, mesh_hex27=args.hex27, misfit_quantity=args.misfit)
+    cfg = dataclasses.replace(cfg, mesh_hex27=args.hex27, misfit_quantity=args.misfit, weights=station_weights(args, len(cfg.stations)))
     data, _ = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{n}", NPZ, fmax=args.fmax,
                               nsources=args.nsources, nprocs=args.nprocs, station_step=args.station_step)
     lam_t, mu_t, rho = true_model(cfg, basin)
@@ -496,7 +516,7 @@ def psf(args):
 
 def invert(args):
     work = (f"{ROOT}/invert_f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}_z{ZSTEP}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
-            + ("" if args.nprocs == 4 else f"_n{args.nprocs}") + ("" if args.misfit == "displacement" else f"_{args.misfit}"))
+            + ("" if args.nprocs == 4 else f"_n{args.nprocs}") + ("" if args.misfit == "displacement" else f"_{args.misfit}") + stations_tag(args))
     truth = {}
 
     def mk(si, pn):
@@ -638,6 +658,54 @@ def heldout_stations(xy, n):
     return sorted(out)
 
 
+def sensors(args):
+    """Choice of --nsel surface stations for --param on the grid of --station-step (semfwi.design): the change of the
+    traces of the start model along --ndir random directions of x (RMS --eps each, forward differences; the first also
+    centered, to check that it is linear), their information F_s on these directions, then the greedy D-optimal choice
+    among the surface stations, without --heldout stations spread over the grid (heldout_stations) that no set uses.
+    For comparison, as many stations spread over the grid (heldout_stations among the candidates) and drawn at random
+    (--seed). sensors_<tag>.json: the sets (dopt, spread, random, heldout), log det of each, and the trace of each F_s."""
+    tag = f"f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+    work = f"{ROOT}/sensors_{tag}"
+    pb, _, _ = make_problem(args, work)
+    rng = np.random.default_rng(args.seed)
+    x0 = np.zeros(pb.size)
+    V = rng.standard_normal((args.ndir, pb.size))
+    V /= np.sqrt(np.mean(V ** 2, axis=1, keepdims=True))
+    t0 = time.time()
+    u0 = pb.evaluate(x0, "x0", grad=False)[1]
+    du = np.stack([(pb.evaluate(x0 + args.eps * v, f"d{i}", grad=False)[1] - u0) / args.eps for i, v in enumerate(V)]).astype(np.float32)
+    back = (u0 - pb.evaluate(x0 - args.eps * V[0], "m0", grad=False)[1]) / args.eps
+    lin = float(np.linalg.norm(du[0] - (du[0] + back) / 2) / np.linalg.norm((du[0] + back) / 2))
+    print(f"{args.ndir + 2} simulations, {time.time() - t0:.0f} s; forward against centered difference, direction 0: {lin:.2e}", flush=True)
+    F = design.information(du, pb.cfg.dt)
+    nsta = len(pb.cfg.stations)
+    nsurf = nsta - 3  # the last three: the vertical array
+    xy = np.array([s[:2] for s in pb.cfg.stations])
+    held = heldout_stations(xy[:nsurf], args.heldout)
+    cand = [s for s in range(nsurf) if s not in held]
+    delta = float(np.mean([np.trace(F[s]) for s in cand])) / args.ndir
+    dopt, logdet = design.greedy_d_optimal(F, args.nsel, delta, cand)
+    sets = dict(dopt=sorted(dopt), spread=sorted(cand[i] for i in heldout_stations(xy[cand], args.nsel)),
+                random=sorted(int(i) for i in rng.choice(cand, args.nsel, replace=False)), heldout=held)
+    score = {k: float(np.linalg.slogdet(delta * np.eye(args.ndir) + F[v].sum(0))[1]) for k, v in sets.items()}
+    out = dict(nsta=nsta, xy=xy.tolist(), sets=sets, order=dopt, logdet_greedy=logdet, logdet=score, delta=delta,
+               trace=[float(np.trace(f)) for f in F], linearity=lin, ndir=args.ndir, eps=args.eps, seed=args.seed)
+    fn = f"{ROOT}/sensors_{tag}_n{args.nsel}.json"
+    json.dump(out, open(fn, "w"))
+    print(f"{fn}: log det " + ", ".join(f"{k} {v:.2f}" for k, v in score.items()))
+
+
+def score(args):
+    """J of each of --iterates (x###.npy, relative to ROOT) on the stations of --stations only (weights of that set)."""
+    work = f"{ROOT}/score_f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+    pb, _, _ = make_problem(args, work)
+    w = pb.cfg.weights
+    for k, fn in enumerate(args.iterates):
+        u = pb.evaluate(np.load(os.path.join(ROOT, fn)), f"x{k}", grad=False)[1]
+        print(f"{fn}: J {misfit.cost(u, pb.dobs, pb.cfg.dt, w, pb.cfg.misfit_quantity):.6e}", flush=True)
+
+
 def run_campaign(args):
     """Inversions of --param from each start map of --bedrocks with each PML configuration of --pmls
     (npml,apow[,growth]), as one task graph (semfwi.campaign), then a vote: the misfit of their last traces on
@@ -727,7 +795,7 @@ def run_campaign(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=("prepare", "forward", "site", "bedrock", "gradcheck", "invert", "psf", "bedmap", "jmap", "jswap", "campaign", "compare"))
+    ap.add_argument("what", choices=("prepare", "forward", "site", "bedrock", "gradcheck", "invert", "psf", "bedmap", "jmap", "jswap", "campaign", "compare", "sensors", "score"))
     ap.add_argument("--fmax", type=float, default=0.5)
     ap.add_argument("--flat", action="store_true", help="forward: flat free surface")
     ap.add_argument("--rock", action="store_true", help="forward: sediments replaced by rock")
@@ -764,7 +832,7 @@ def main():
     ap.add_argument("--nsed", type=int, default=None, help="forward: elements across the sediment box (e2vp2.config_3d)")
     ap.add_argument("--bedrocks", nargs="+", metavar="TAG", help="campaign: the start maps, bedrock_TAG.npz")
     ap.add_argument("--pmls", nargs="+", default=["2,10"], metavar="NPML,APOW", help="campaign: the PML configurations")
-    ap.add_argument("--heldout", type=int, default=12, help="campaign: surface stations of the vote, out of the inversions")
+    ap.add_argument("--heldout", type=int, default=12, help="campaign: surface stations of the vote, out of the inversions; sensors: out of every set")
     ap.add_argument("--misfit", choices=("displacement", "velocity"), default="displacement",
                     help="gradcheck, invert, campaign: quantity compared by J (Config.misfit_quantity)")
     ap.add_argument("--forces", nargs="*", default=[], metavar="X,Y", help="campaign: vertical surface forces after the earthquakes")
@@ -783,13 +851,19 @@ def main():
     ap.add_argument("--ref", metavar="TAG", help="compare: the reference run, forward_TAG.npz")
     ap.add_argument("--tags", nargs="+", default=[], metavar="TAG", help="compare: the runs compared to --ref")
     ap.add_argument("--split", type=float, default=12., help="compare: the time (s) between the two windows")
+    ap.add_argument("--stations", metavar="FILE:SET", help="invert, score: only the stations of SET in FILE (sensors)")
+    ap.add_argument("--nsel", type=int, default=24, help="sensors: stations chosen")
+    ap.add_argument("--ndir", type=int, default=16, help="sensors: random directions of x")
+    ap.add_argument("--eps", type=float, default=0.05, help="sensors: RMS of each direction (x units)")
+    ap.add_argument("--seed", type=int, default=0, help="sensors: directions and random set")
+    ap.add_argument("--iterates", nargs="+", default=[], metavar="X_NPY", help="score: iterates, relative to $SEMFWI_RUNS/e2vp3d")
     ap.add_argument("--ngll", type=int, default=5, help="forward: GLL points per direction of each element")
     args = ap.parse_args()
     os.makedirs(ROOT, exist_ok=True)
     if args.what == "prepare":
         e2vp2.prepare(NPZ)
     else:
-        {"forward": forward, "site": site, "bedrock": bedrock, "gradcheck": gradcheck, "invert": invert, "psf": psf, "bedmap": bedmap, "jmap": jmap, "jswap": jswap, "campaign": run_campaign, "compare": compare}[args.what](args)
+        {"forward": forward, "site": site, "bedrock": bedrock, "gradcheck": gradcheck, "invert": invert, "psf": psf, "bedmap": bedmap, "jmap": jmap, "jswap": jswap, "campaign": run_campaign, "compare": compare, "sensors": sensors, "score": score}[args.what](args)
 
 
 if __name__ == "__main__":

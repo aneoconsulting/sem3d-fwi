@@ -194,3 +194,39 @@ def test_extra_sources():
     assert np.all(np.abs(p[:, :2]) <= 2000.) and np.all((p[:, 2] <= -2000.) & (p[:, 2] >= -4500.))
     d = np.linalg.norm(p[:, None] - p[None], axis=2) + 1e9 * np.eye(len(p))
     assert d.min() > 500.
+
+
+def test_sensors(tmp_path, monkeypatch):
+    """run_e2vp3d.sensors with the simulations replaced by traces linear in x: the sets are disjoint from the held-out
+    stations, the D-optimal set has the largest log det, and --stations gives weights 1 on its set only."""
+    import argparse
+    import json
+    from types import SimpleNamespace
+    import run_e2vp3d as r
+    xs = np.arange(-2750., 2751., 250.)
+    stations = [(a, b, 0.) for a in xs for b in xs] + [(0., 0., -d) for d in (10., 100., 1000.)]
+    nsta, n, nt = len(stations), 121, 8
+    rng = np.random.default_rng(1)
+    gain = np.exp(-np.hypot(*np.array(stations)[:, :2].T) / 1500.)       # stations far from the centre see little
+    A = rng.standard_normal((nsta, nt, 3, n)) * gain[:, None, None, None]
+
+    class Fake:
+        size = n
+        cfg = SimpleNamespace(stations=stations, dt=0.1, weights=None, misfit_quantity="displacement")
+        dobs = np.zeros((1, nsta, nt, 3))
+
+        def evaluate(self, x, tag, grad=True):
+            return None, np.einsum("stcn,n->stc", A, x)[None], None
+    monkeypatch.setattr(r, "ROOT", str(tmp_path))
+    monkeypatch.setattr(r, "make_problem", lambda args, work: (Fake(), None, None))
+    args = argparse.Namespace(fmax=0.5, nsources=1, station_step=250., param="interface", bedrock="f1_t24", seed=0,
+                              ndir=8, eps=0.05, nsel=10, heldout=12, stations=None)
+    r.sensors(args)
+    d = json.load(open(tmp_path / "sensors_f0.5_s1_st250_interface_bedrock-f1_t24_n10.json"))
+    sets = d["sets"]
+    assert d["nsta"] == nsta and len(sets["heldout"]) == 12 and d["linearity"] < 1e-6
+    for k in ("dopt", "spread", "random"):
+        assert len(sets[k]) == 10 and not set(sets[k]) & set(sets["heldout"]) and max(sets[k]) < nsta - 3
+    assert d["logdet"]["dopt"] > max(d["logdet"]["spread"], d["logdet"]["random"])
+    w = np.array(r.station_weights(argparse.Namespace(stations="sensors_f0.5_s1_st250_interface_bedrock-f1_t24_n10.json:dopt"), nsta))
+    assert set(np.nonzero(w[:, 0])[0]) == set(sets["dopt"]) and np.all(w.sum(1) % 3 == 0)
