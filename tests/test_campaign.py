@@ -143,10 +143,10 @@ def test_failed_task_aborts_dependents(tmp_path):
         g.wait([out])
 
 
-def test_cvar():
+def test_elite_mean():
     v = [4., 1., 3., 2.]
-    assert campaign.cvar(v, 0.5) == 1.5 and campaign.cvar(v, 1.) == 2.5
-    assert np.isclose(campaign.cvar(v, 0.375), (1. + 0.5 * 2.) / 1.5)
+    assert campaign.elite_mean(v, 0.5) == 1.5 and campaign.elite_mean(v, 1.) == 2.5
+    assert np.isclose(campaign.elite_mean(v, 0.375), (1. + 0.5 * 2.) / 1.5)
     assert [campaign.elite_size(f, 4) for f in (0.1, 0.25, 0.5, 0.6, 1.)] == [1, 1, 2, 3, 4]
 
 
@@ -166,7 +166,7 @@ def test_selection_continues_the_elite(tmp_path):
     g.wait([*first, s1, *elite1, s2, *c.members.values(), vote])
     s1, s2 = json.loads(g.get(s1)), json.loads(g.get(s2))
     assert s1["elite"] == s1["ranking"][:2] and len(s2["scores"]) == 2 and set(s2["scores"]) == set(s1["elite"])
-    assert np.isclose(s1["cvar"], np.mean([s1["scores"][m] for m in s1["elite"]]))
+    assert np.isclose(s1["elite_mean"], np.mean([s1["scores"][m] for m in s1["elite"]]))
     for name, rid in zip(s1["elite"], elite1):
         r = pickle.loads(g.get(rid))
         h = campaign.Campaign(g)

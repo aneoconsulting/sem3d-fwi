@@ -161,7 +161,7 @@ member's last traces on given data, e.g. held-out stations). The mesh, the probl
 each source are sent once and shared by every task; the worker writes the model of each `eval` from x.
 Other tasks serve many members: `select` (`Campaign.add_selection`) lets the best fraction of the members,
 by their misfit, go on for more iterations from their line-search state and stops the others, with the mean
-misfit of that fraction (CVaR); `query` (`Campaign.add_query`) is a query by committee: the last models are run on
+misfit of that fraction (elite mean); `query` (`Campaign.add_query`) is a query by committee: the last models are run on
 candidate sources, ranked by the spread of the traces between the members.
 `renew` (`Campaign.add_renewal`) starts new members from models drawn around the elite. The option `explore` of
 `linesearch` tries other steps and directions at the same time as each iteration.

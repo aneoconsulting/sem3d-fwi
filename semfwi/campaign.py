@@ -11,9 +11,9 @@ Task kinds (payload["kind"]):
          Output: the member's result (pickle: status, x, J, history, xs, u = traces of x).
   vote : after all members: a score per member (misfit of its last traces on the data of the vote,
          weights given, e.g. stations held out of the inversion), lowest first. Output: JSON.
-  select : a round of selection (F. Gatti: CVaR on the members that fit best): the same scores, the best
+  select : a round of selection (F. Gatti: on the members that fit best): the same scores, the best
          ceil(fraction n) members (the elite) go on for more iterations from their line-search state, the
-         others stop. Outputs: JSON (scores, ranking, elite, cvar = mean score of the best fraction), then
+         others stop. Outputs: JSON (scores, ranking, elite, elite_mean = mean score of the best fraction), then
          the result of each elite member, best first (given to its next step).
   renew : new members, started from models drawn around the mean of given members (the elite) with their
          spread, as the next generation of the cross-entropy method. Outputs: the result of each.
@@ -148,9 +148,10 @@ def elite_size(fraction, n):
     return int(np.ceil(fraction * n - 1e-9))
 
 
-def cvar(scores, fraction):
-    """Mean of the lowest fraction of the scores (conditional value at risk of the best side: the elite of the
-    cross-entropy method); the last score counts for the part of it inside the fraction."""
+def elite_mean(scores, fraction):
+    """Mean of the lowest fraction of the scores (the elite of the cross-entropy method, Rubinstein 1999); the last
+    score counts for the part of it inside the fraction. It is -CVaR_{1-fraction}(-scores): the CVaR of
+    Rockafellar & Uryasev 2000 is the mean of the worst losses, here the best scores."""
     v = np.sort(np.asarray(scores, float))
     m = np.clip(fraction * len(v) - np.arange(len(v)), 0., 1.)
     return float(m @ v / m.sum())
@@ -161,7 +162,7 @@ def select_task(ctx):
     results, scores = member_scores(ctx, p)
     ranking = sorted(scores, key=scores.get)
     elite = ranking[:len(ctx.outputs) - 1]
-    summary = dict(scores=scores, ranking=ranking, elite=elite, cvar=cvar(list(scores.values()), p["fraction"]))
+    summary = dict(scores=scores, ranking=ranking, elite=elite, elite_mean=elite_mean(list(scores.values()), p["fraction"]))
     ctx.send({ctx.outputs[0]: json.dumps(summary).encode()})
     for name, out in zip(elite, ctx.outputs[1:]):
         base = results[name]["base"]
