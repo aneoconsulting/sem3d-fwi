@@ -1170,3 +1170,22 @@ def test_source_taper():
     assert np.all(w[(d0 >= 40.) & (d1 >= 40.)] == 1.) and np.all(w[(d0 < 40.) | (d1 < 40.)] < 1.)
     line = w[10:15, 10, 10]  # x = 0 .. 40 at the first source
     assert np.all(np.diff(line) > 0) and np.isclose(line[2], 0.5)
+
+
+def test_station_information_and_greedy_choice():
+    """F_s = dt sum_t (du_s)^T W du_s; the greedy D-optimal choice skips a station that repeats one already chosen."""
+    from semfwi import design
+    rng = np.random.default_rng(0)
+    du = rng.standard_normal((3, 2, 4, 5, 3))                          # k=3 directions, 2 sources, 4 stations
+    w = np.ones((4, 3)); w[2] = 0.
+    F = design.information(du, 0.1, w)
+    s = 1
+    ref = 0.1 * sum(du[:, i, s].reshape(3, -1) @ du[:, i, s].reshape(3, -1).T for i in range(2))
+    assert np.allclose(F[s], ref) and np.allclose(F[2], 0.)
+    e = np.eye(3)
+    F = np.stack([10 * np.outer(e[0], e[0]), 10 * np.outer(e[0], e[0]), 2 * np.outer(e[1], e[1]), 1.5 * np.outer(e[2], e[2])])
+    chosen, logdet = design.greedy_d_optimal(F, 3, delta=1.)
+    assert chosen[:2] in ([0, 2], [1, 2]) and chosen[2] == 3 and np.all(np.diff(logdet) > 0)
+    assert np.isclose(logdet[-1], np.linalg.slogdet(np.eye(3) + F[chosen].sum(0))[1])
+    chosen, _ = design.greedy_d_optimal(F, 1, delta=1., candidates=[1, 2, 3])
+    assert chosen == [1]
