@@ -220,7 +220,8 @@ def test_sensors(tmp_path, monkeypatch):
     monkeypatch.setattr(r, "ROOT", str(tmp_path))
     monkeypatch.setattr(r, "make_problem", lambda args, work: (Fake(), None, None))
     args = argparse.Namespace(fmax=0.5, nsources=1, station_step=250., param="interface", bedrock="f1_t24", seed=0,
-                              ndir=8, eps=0.05, nsel=10, heldout=12, stations=None)
+                              ndir=8, eps=0.05, nsel=10, heldout=12, stations=None, data_nsed=None,
+                              data_hex27=False)
     r.sensors(args)
     d = json.load(open(tmp_path / "sensors_f0.5_s1_st250_interface_bedrock-f1_t24_n10.json"))
     sets = d["sets"]
@@ -230,3 +231,27 @@ def test_sensors(tmp_path, monkeypatch):
     assert d["logdet"]["dopt"] > max(d["logdet"]["spread"], d["logdet"]["random"])
     w = np.array(r.station_weights(argparse.Namespace(stations="sensors_f0.5_s1_st250_interface_bedrock-f1_t24_n10.json:dopt"), nsta))
     assert set(np.nonzero(w[:, 0])[0]) == set(sets["dopt"]) and np.all(w.sum(1) % 3 == 0)
+
+
+def test_data_config(tmp_path, monkeypatch):
+    """Data on another mesh (--data-nsed, --data-hex27): elements of 200 m against 250 m at 0.5 Hz, 27-node elements,
+    0.2 s longer, own directory, and the mesh builds (topography zero over the PMLs); without them, the tags of the
+    problems and the directory of the data of the campaigns are unchanged."""
+    import argparse
+    import run_e2vp3d as r
+    from semfwi import hexmesh
+    npz = tmp_path / "basin.npz"
+    e2vp2.prepare(npz, half=3000., margin=200.)
+    monkeypatch.setattr(r, "ROOT", str(tmp_path))
+    monkeypatch.setattr(r, "NPZ", str(npz))
+    a = argparse.Namespace(fmax=0.5, nsources=1, nprocs=4, station_step=500., data_npml=4, data_ngll=5, data_nsed=None,
+                           data_hex27=False)
+    assert r.data_tag(a) == "" and not r.other_data_mesh(a)
+    ref, _ = r.data_config(a)
+    assert ref.workdir.endswith("data_f0.5_s1_npml4_g5") and not ref.mesh_hex27 and ref.h_elem == 250.
+    b = argparse.Namespace(**{**vars(a), "data_nsed": 5, "data_hex27": True})
+    data, _ = r.data_config(b)
+    assert r.data_tag(b) == "_data-npml4-g5-e5-h27" and data.workdir.endswith("data_f0.5_s1_npml4_g5_e5_h27")
+    assert data.mesh_hex27 and data.h_elem == 200. and data.sim_time > ref.sim_time + 0.1
+    nodes, elems, _, _ = hexmesh.build(data)
+    assert elems.shape[1] == 27 and len(data.stations) == len(ref.stations)

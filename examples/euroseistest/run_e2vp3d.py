@@ -381,15 +381,49 @@ def stations_tag(args):
     return "" if not args.stations else "_" + os.path.basename(args.stations).replace(".json", "").replace(":", "-")
 
 
+def other_data_mesh(args):
+    return bool(args.data_nsed or args.data_hex27)
+
+
+def data_tag(args):
+    """Tag of the problems whose data come from another mesh (data_config); empty otherwise."""
+    if not other_data_mesh(args):
+        return ""
+    return (f"_data-npml{args.data_npml}-g{args.data_ngll}" + (f"-e{args.data_nsed}" if args.data_nsed else "")
+            + ("-h27" if args.data_hex27 else ""))
+
+
+def data_config(args, forces=(), fname=""):
+    """cfg and basin of the data of the true model: PMLs of --data-npml elements, --data-ngll GLL points and, with
+    --data-nsed or --data-hex27, elements other than those of the problems: --data-nsed elements across the box of the
+    sediment elements (4 at 0.5 Hz for the problems; 5 gives 200 m against 250 m, a ratio that is not an integer, so that
+    the mesh of the data is not a refinement of that of the inversion, Lionheart 2004, §6.1), on 27-node elements with
+    --data-hex27. Their time step differs from that of the problems: then simulated 0.2 s longer, so that resample
+    covers the time grid of every problem."""
+    other = other_data_mesh(args)
+    tag = (f"_e{args.data_nsed}" if args.data_nsed else "") + ("_h27" if args.data_hex27 else "")
+    data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{fname}_npml{args.data_npml}_g{args.data_ngll}{tag}",
+                                  NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, npml=args.data_npml,
+                                  ngll=args.data_ngll, nsed=args.data_nsed, forces=forces, station_step=args.station_step,
+                                  sim_time=3. / args.fmax + 6.2 if other else None)
+    return dataclasses.replace(data, mesh_hex27=args.data_hex27), basin
+
+
 def observed(args, work):
-    """cfg and basin of a problem in work, the data of the true model on its grid, and that model (lambda, mu, rho)."""
+    """cfg and basin of a problem in work, the data of the true model, and that model (lambda, mu, rho) on its grid.
+    The data: on the mesh of the problem (5 GLL points, the PMLs of config_3d) or, with --data-nsed or --data-hex27,
+    those of data_config, resampled on the time grid of the problem."""
     n = "" if args.nprocs == 4 else f"_n{args.nprocs}"
     cfg, basin = e2vp2.config_3d(work, NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, grid_kind=args.grid,
                                  top_split=args.top_split, station_step=args.station_step)
     cfg = dataclasses.replace(cfg, mesh_hex27=args.hex27, misfit_quantity=args.misfit, weights=station_weights(args, len(cfg.stations)))
+    lam_t, mu_t, rho = true_model(cfg, basin)
+    if other_data_mesh(args):
+        data, dbasin = data_config(args)
+        dref = problem.observed(data, Runner(data), data.workdir, *true_model(data, dbasin), pml="follow")
+        return cfg, basin, resample(dref, data.dt, cfg.dt, cfg.nt), (lam_t, mu_t, rho)
     data, _ = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{n}", NPZ, fmax=args.fmax,
                               nsources=args.nsources, nprocs=args.nprocs, station_step=args.station_step)
-    lam_t, mu_t, rho = true_model(cfg, basin)
     return cfg, basin, problem.observed(data, Runner(data), data.workdir, lam_t, mu_t, rho, pml="follow"), (lam_t, mu_t, rho)
 
 
@@ -434,7 +468,7 @@ def gradcheck(args):
     on its map, centred at the same point (h = 1e-2: 1 m deeper at its centre); interface-v0g: then v0 alone (h = 1e-2:
     1 m/s) and g alone (5e-3 /s); interface-pw: then the Vs of each knot alone (h = 1e-2: 1 m/s)."""
     tag = (f"f{args.fmax:g}" + ("" if args.param == "kg" else f"_{args.param}") + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
-           + ("" if args.nsources == 3 else f"_s{args.nsources}") + station_tag(args) + ("_h27" if args.hex27 else "")
+           + ("" if args.nsources == 3 else f"_s{args.nsources}") + station_tag(args) + data_tag(args) + ("_h27" if args.hex27 else "")
            + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
            + ("" if args.misfit == "displacement" else f"_{args.misfit}"))
     pb, _, basin = make_problem(args, f"{ROOT}/gradcheck_{tag}")
@@ -483,7 +517,7 @@ def psf(args):
     from semfwi import hessian
     assert not args.param.startswith("interface"), "psf: bumps on the grid nodes"
     tag = f"f{args.fmax:g}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "") \
-        + (f"_at{args.at[0]:g}_{args.at[1]:g}" if args.at else "") + station_tag(args)
+        + (f"_at{args.at[0]:g}_{args.at[1]:g}" if args.at else "") + station_tag(args) + data_tag(args)
     pb, _, basin = make_problem(args, f"{ROOT}/psf_{tag}")
     st = np.array(pb.cfg.stations)
     sed = basin._bilinear(basin.surface, st[:, 0], st[:, 1]) - basin._bilinear(basin.bedrock, st[:, 0], st[:, 1])
@@ -515,8 +549,9 @@ def psf(args):
 
 
 def invert(args):
-    work = (f"{ROOT}/invert_f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}_z{ZSTEP}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
-            + ("" if args.nprocs == 4 else f"_n{args.nprocs}") + ("" if args.misfit == "displacement" else f"_{args.misfit}") + stations_tag(args))
+    work = (f"{ROOT}/invert_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{data_tag(args)}_{args.param}_z{ZSTEP}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+            + ("" if args.nprocs == 4 else f"_n{args.nprocs}") + ("" if args.misfit == "displacement" else f"_{args.misfit}") + stations_tag(args)
+            + ("_h27" if args.hex27 else "") + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}"))
     truth = {}
 
     def mk(si, pn):
@@ -579,7 +614,7 @@ def jmap(args):
     """J of the bedrock map of --bedrock, sediments and rock as at the start of --param interface (x = 0): one forward
     per source, no gradient; jmap_<tag>.json."""
     args.param = "interface"
-    tag = (f"f{args.fmax:g}_bedrock-{args.bedrock}" + ("" if args.nsources == 3 else f"_s{args.nsources}") + station_tag(args)
+    tag = (f"f{args.fmax:g}_bedrock-{args.bedrock}" + ("" if args.nsources == 3 else f"_s{args.nsources}") + station_tag(args) + data_tag(args)
            + ("" if args.nprocs == 4 else f"_n{args.nprocs}"))
     pb, _, _ = make_problem(args, f"{ROOT}/jmap_{tag}")
     J = pb.evaluate(np.zeros(pb.size), "x0", grad=False)[0]
@@ -594,7 +629,7 @@ def jswap(args):
     its best line in depth (least squares over the sediment nodes below the surface); transition, the sharp bedrock
     replaced by the logistic transition of InterfaceProblem (width hz / 2) at the true depth, between the sediments
     continued below it by their base values and the first crustal layer. One forward per source; jswap_<tag>.json."""
-    tag = f"f{args.fmax:g}_{args.swap}{station_tag(args)}" + ("" if args.nprocs == 4 else f"_n{args.nprocs}")
+    tag = f"f{args.fmax:g}_{args.swap}{station_tag(args)}{data_tag(args)}" + ("" if args.nprocs == 4 else f"_n{args.nprocs}")
     cfg, basin, dobs, (_, _, rho) = observed(args, f"{ROOT}/jswap_{tag}")
     X, Y, Z = cfg.grid.mesh()
     vp, vs, _ = basin.properties(X, Y, Z)
@@ -665,7 +700,7 @@ def sensors(args):
     among the surface stations, without --heldout stations spread over the grid (heldout_stations) that no set uses.
     For comparison, as many stations spread over the grid (heldout_stations among the candidates) and drawn at random
     (--seed). sensors_<tag>.json: the sets (dopt, spread, random, heldout), log det of each, and the trace of each F_s."""
-    tag = f"f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+    tag = f"f{args.fmax:g}_s{args.nsources}{station_tag(args)}{data_tag(args)}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
     work = f"{ROOT}/sensors_{tag}"
     pb, _, _ = make_problem(args, work)
     rng = np.random.default_rng(args.seed)
@@ -698,7 +733,7 @@ def sensors(args):
 
 def score(args):
     """J of each of --iterates (x###.npy, relative to ROOT) on the stations of --stations only (weights of that set)."""
-    work = f"{ROOT}/score_f{args.fmax:g}_s{args.nsources}{station_tag(args)}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
+    work = f"{ROOT}/score_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{data_tag(args)}_{args.param}" + (f"_bedrock-{args.bedrock}" if args.bedrock else "")
     pb, _, _ = make_problem(args, work)
     w = pb.cfg.weights
     for k, fn in enumerate(args.iterates):
@@ -725,14 +760,12 @@ def run_campaign(args):
     forces = [tuple(float(v) for v in s.split(",")) for s in args.forces]
     fname = "".join(f"_F{x:g},{y:g}" for x, y in forces)
     pname = {p: f"pml{p[0]:g}-{p[1]:g}" + ("" if p[2] == 1. else f"-g{p[2]:g}") for p in pmls}
-    tag = (f"f{args.fmax:g}_s{args.nsources}{station_tag(args)}{fname}_{args.param}_" + "+".join(args.bedrocks) + "_" + "+".join(pname.values())
+    tag = (f"f{args.fmax:g}_s{args.nsources}{station_tag(args)}{data_tag(args)}{fname}_{args.param}_" + "+".join(args.bedrocks) + "_" + "+".join(pname.values())
            + ("_h27" if args.hex27 else "") + ("" if args.grid == "regular" else f"_grid{args.grid}{args.top_split}")
            + ("" if args.misfit == "displacement" else f"_{args.misfit}") + f"_hs{args.heldout}" + ("" if args.elite is None else f"_elite{args.elite:g}-{args.more}")
            + (f"_renew{args.renew}" if args.renew else "") + (f"_explore{args.explore}" if args.explore else ""))
     work = f"{ROOT}/campaign_{tag}"
-    data, basin = e2vp2.config_3d(f"{ROOT}/data_f{args.fmax:g}_s{args.nsources}{station_tag(args)}{fname}_npml{args.data_npml}_g{args.data_ngll}",
-                                  NPZ, fmax=args.fmax, nsources=args.nsources, nprocs=args.nprocs, npml=args.data_npml,
-                                  ngll=args.data_ngll, forces=forces, station_step=args.station_step)
+    data, basin = data_config(args, forces, fname)
     dref = problem.observed(data, Runner(data), data.workdir, *true_model(data, basin), pml="follow")
     nsurf = len(data.stations) - 3  # the surface grid, then the vertical array (always in the inversions)
     held = np.zeros((len(data.stations), 3))
@@ -845,8 +878,10 @@ def main():
     ap.add_argument("--renew", type=int, default=0, metavar="N", help="campaign: N new members started around the elite")
     ap.add_argument("--query", type=int, nargs="?", const=3, default=0, metavar="N",
                     help="campaign: query by committee on the N (3) earthquakes that follow those of --nsources")
-    ap.add_argument("--data-npml", type=int, default=4, help="campaign: PML elements of the data")
-    ap.add_argument("--data-ngll", type=int, default=7, help="campaign: GLL points of the data")
+    ap.add_argument("--data-npml", type=int, default=4, help="campaign, and the problems with --data-nsed or --data-hex27: PML elements of the data")
+    ap.add_argument("--data-ngll", type=int, default=7, help="campaign, and the problems with --data-nsed or --data-hex27: GLL points of the data")
+    ap.add_argument("--data-nsed", type=int, help="elements across the sediment box for the data (e2vp2.config_3d nsed; 4 at 0.5 Hz for the problems)")
+    ap.add_argument("--data-hex27", action="store_true", help="the data on 27-node elements")
     ap.add_argument("--graph", choices=("local", "armonik"), default="local", help="campaign: where the task graph runs")
     ap.add_argument("--ref", metavar="TAG", help="compare: the reference run, forward_TAG.npz")
     ap.add_argument("--tags", nargs="+", default=[], metavar="TAG", help="compare: the runs compared to --ref")
