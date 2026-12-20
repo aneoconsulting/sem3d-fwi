@@ -114,8 +114,10 @@ class Runner:
             cmd = launcher.format(n=self.cfg.nprocs).split() + ["sem3d.exe"]
             with open(f"{d}/sem3d.log", "w") as fout:
                 r = subprocess.run(cmd, stdout=fout, stderr=subprocess.STDOUT, cwd=d, env=self.env())
-            if r.returncode != 0:
-                raise SimulationError(f"SEM3D failed in {d} (code {r.returncode}), see sem3d.log")
+            if r.returncode != 0:  # the end of the log goes with the error: a worker deletes its directory
+                with open(f"{d}/sem3d.log", errors="replace") as f:
+                    tail = "".join(f.readlines()[-8:])
+                raise SimulationError(f"SEM3D failed in {d} (code {r.returncode}), end of sem3d.log:\n{tail}")
             with open(f"{d}/.done", "w") as f:
                 f.write(h)
         dt, n = sem_io.read_log(d)
