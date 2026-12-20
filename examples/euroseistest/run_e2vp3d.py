@@ -789,7 +789,7 @@ def run_campaign(args):
     else:
         g = campaign.LocalGraph(f"{work}/scratch", workers=1)
     try:
-        c = campaign.Campaign(g)
+        c = campaign.Campaign(g, args.store)
         for name, pb in members.items():
             c.add_member(name, pb, np.zeros(pb.size), dict(niter=args.iters, step0=0.05, explore=args.explore))
         pb = next(iter(members.values()))
@@ -883,6 +883,8 @@ def main():
     ap.add_argument("--data-nsed", type=int, help="elements across the sediment box for the data (e2vp2.config_3d nsed; 4 at 0.5 Hz for the problems)")
     ap.add_argument("--data-hex27", action="store_true", help="the data on 27-node elements")
     ap.add_argument("--graph", choices=("local", "armonik"), default="local", help="campaign: where the task graph runs")
+    ap.add_argument("--store", metavar="DIR", help="campaign: mesh, problems, inputs and data as files of DIR, read by every "
+                    "worker (a shared file system), instead of data of the graph (semfwi.campaign)")
     ap.add_argument("--ref", metavar="TAG", help="compare: the reference run, forward_TAG.npz")
     ap.add_argument("--tags", nargs="+", default=[], metavar="TAG", help="compare: the runs compared to --ref")
     ap.add_argument("--split", type=float, default=12., help="compare: the time (s) between the two windows")
