@@ -29,6 +29,11 @@ Data, each sent once and shared by every task that reads it: the mesh (per mesh 
 source (input.spec, stations, source files: they do not depend on the model), the data of a source, then per
 trial the model x, per iteration the line-search state, per (x, source) the eval output.
 
+With a store (Campaign(graph, store=directory), a directory every worker reads, e.g. on Lustre), these
+immutable data are files there, named by the hash of their content, instead of results of the graph: the payloads
+hold "store:<path>", the tasks do not depend on them and read them directly, so that ArmoniK does not copy them for
+every task. A worker process keeps the problems and data it has decoded, by id, for the tasks that follow.
+
 The graph runs on a Graph: LocalGraph here (a thread pool), armonik_graph.ArmoniKGraph on ArmoniK. A task
 sees a context with: payload (dict), outputs (its expected output ids), scratch (a directory), get(id),
 create({name: bytes}) -> {name: id}, reserve([names]) -> {name: id} (outputs of subtasks), submit([task]),
@@ -60,15 +65,53 @@ MODEL_FILES = ("Lambda.h5", "Mu.h5", "Rho.h5", "material.spec", "material.input"
 BASE = ("version", "member", "problem", "mesh", "inputs", "dobs")
 
 
+# ---------------------------------------------------------------- data
+
+STORE = "store:"
+
+
+def task_def(payload, deps, outputs):
+    """A task; the data of the store are not dependencies (the task reads them itself)."""
+    return dict(payload=payload, deps=list(dict.fromkeys(d for d in deps if not d.startswith(STORE))), outputs=outputs)
+
+
+def fetch(ctx, rid):
+    """Content of rid: a dependency of the task, or a file of the store."""
+    if rid.startswith(STORE):
+        with open(rid[len(STORE):], "rb") as f:
+            return f.read()
+    return ctx.get(rid)
+
+
+_decoded = {}  # (kind, id) -> object: problems and data, immutable, decoded once per worker process
+
+
+def cached(ctx, rid, decode):
+    key = (decode.__name__, rid)
+    if key not in _decoded:
+        _decoded[key] = decode(fetch(ctx, rid))
+    return _decoded[key]
+
+
+def problem_of(ctx, rid):
+    """The problem of rid (a copy: the tasks set its cfg, its dobs)."""
+    return copy.copy(cached(ctx, rid, pickle.loads))
+
+
+def array_of(ctx, rid):
+    return cached(ctx, rid, armonik_io.decode_array)
+
+
 # ---------------------------------------------------------------- tasks
 
-def mesh_dir(data, scratch):
-    """Mesh directory (sem/ and material.input), extracted once per content under scratch/mesh."""
-    d = os.path.join(scratch, "mesh", hashlib.sha1(data).hexdigest())
+def mesh_dir(ctx, rid, scratch):
+    """Mesh directory (sem/ and material.input) of rid, extracted once per id under scratch/mesh (an id has one
+    content: the data are immutable; the content is read only to extract it)."""
+    d = os.path.join(scratch, "mesh", hashlib.sha1(rid.encode()).hexdigest())
     if not os.path.isdir(d):
         os.makedirs(os.path.dirname(d), exist_ok=True)
         tmp = tempfile.mkdtemp(dir=os.path.dirname(d))
-        armonik_io.unpack(data, tmp)
+        armonik_io.unpack(fetch(ctx, rid), tmp)
         try:
             os.rename(tmp, d)
         except OSError:  # extracted meanwhile by another task
@@ -78,10 +121,10 @@ def mesh_dir(data, scratch):
 
 def eval_task(ctx):
     p = ctx.payload
-    pb = pickle.loads(ctx.get(p["problem"]))
+    pb = problem_of(ctx, p["problem"])
     x = armonik_io.decode_array(ctx.get(p["x"]))
-    dobs = armonik_io.decode_array(ctx.get(p["dobs"])) if p["grad"] else None
-    mesh = mesh_dir(ctx.get(p["mesh"]), ctx.scratch)
+    dobs = array_of(ctx, p["dobs"]) if p["grad"] else None
+    mesh = mesh_dir(ctx, p["mesh"], ctx.scratch)
     os.makedirs(ctx.scratch, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ctx.scratch) as w:
         cfg = copy.copy(pb.cfg)
@@ -89,7 +132,7 @@ def eval_task(ctx):
         cfg.sem3d_bin = os.environ.get("SEM3D_BIN") or cfg.sem3d_bin
         pb.cfg = cfg
         d = os.path.join(w, "fwd")
-        armonik_io.unpack(ctx.get(p["inputs"]), d)
+        armonik_io.unpack(fetch(ctx, p["inputs"]), d)
         os.symlink(os.path.join(mesh, "sem"), os.path.join(d, "sem"))
         shutil.copy(os.path.join(mesh, "material.input"), d)
         try:
@@ -103,8 +146,8 @@ def eval_task(ctx):
 
 
 def load_problem(ctx, p):
-    pb = pickle.loads(ctx.get(p["problem"]))
-    pb.dobs = np.stack([armonik_io.decode_array(ctx.get(i)) for i in p["dobs"]])
+    pb = problem_of(ctx, p["problem"])
+    pb.dobs = np.stack([array_of(ctx, i) for i in p["dobs"]])
     return pb
 
 
@@ -179,7 +222,7 @@ def select_task(ctx):
     ctx.send({ctx.outputs[0]: json.dumps(summary).encode()})
     for name, out in zip(elite, ctx.outputs[1:]):
         base = results[name]["base"]
-        st, x = linesearch.resume(pickle.loads(ctx.get(base["problem"])), results[name]["state"], p["niter"])
+        st, x = linesearch.resume(problem_of(ctx, base["problem"]), results[name]["state"], p["niter"])
         if x is None:  # its line search had failed: nothing to continue
             ctx.send({out: pickle.dumps(results[name])})
         else:
@@ -199,7 +242,7 @@ def renew_task(ctx):
     p = ctx.payload
     results = evaluated(pickle.loads(ctx.get(rid)) for rid in p["results"])
     assert results, "no member to draw from: the starting model of every one failed"
-    pbs = [pickle.loads(ctx.get(r["base"]["problem"])) for r in results]
+    pbs = [problem_of(ctx, r["base"]["problem"]) for r in results]
     v = [pb.unknowns(r["x"]) for pb, r in zip(pbs, results)]
     assert len({len(a) for a in v}) == 1, "members with different unknowns cannot be averaged"
     new, mean = draw_models(np.stack(v), len(ctx.outputs), p["spread"], np.random.default_rng(p["seed"]))
@@ -226,13 +269,13 @@ def query_task(ctx):
         names = [f"{name}-query-{s}" for s in range(nsrc)]
         outs = ctx.reserve(names)
         for s in range(nsrc):
-            tasks.append(dict(payload=dict(version=VERSION, kind="eval", problem=base["problem"], mesh=base["mesh"],
-                                           inputs=p["inputs"][s], x=x, source=s, grad=False),
-                              deps=[base["problem"], base["mesh"], p["inputs"][s], x], outputs=[outs[names[s]]]))
+            tasks.append(task_def(dict(version=VERSION, kind="eval", problem=base["problem"], mesh=base["mesh"],
+                                       inputs=p["inputs"][s], x=x, source=s, grad=False),
+                                  [base["problem"], base["mesh"], p["inputs"][s], x], [outs[names[s]]]))
         evals.append([outs[k] for k in names])
-    tasks.append(dict(payload=dict(version=VERSION, kind="disagree", members=[r["member"] for r in results], evals=evals,
-                                   weights=p["weights"]),
-                      deps=[e for row in evals for e in row], outputs=ctx.outputs))
+    tasks.append(task_def(dict(version=VERSION, kind="disagree", members=[r["member"] for r in results], evals=evals,
+                               weights=p["weights"]),
+                          [e for row in evals for e in row], ctx.outputs))
     ctx.submit(tasks)
 
 
@@ -283,21 +326,21 @@ def submit_evaluation(g, p, st, x, output):
         names = [f"{p['member']}-eval-{k}-{s}" for s in range(nsrc)]
         outs = g.reserve(names)
         evals.append([outs[n] for n in names])
-        tasks += [dict(payload=dict(version=VERSION, problem=p["problem"], kind="eval", mesh=p["mesh"], inputs=p["inputs"][s],
-                                    dobs=p["dobs"][s], x=xid, source=s, grad=True),
-                       deps=[p["problem"], p["mesh"], p["inputs"][s], p["dobs"][s], xid], outputs=[evals[k][s]])
+        tasks += [task_def(dict(version=VERSION, problem=p["problem"], kind="eval", mesh=p["mesh"], inputs=p["inputs"][s],
+                                dobs=p["dobs"][s], x=xid, source=s, grad=True),
+                           [p["problem"], p["mesh"], p["inputs"][s], p["dobs"][s], xid], [evals[k][s]])
                   for s in range(nsrc)]
     step = dict(p, kind="step", state=ids["state"], evals=evals[0], extra=evals[1:])
-    tasks.append(dict(payload=step, deps=[p["problem"], ids["state"], *(i for e in evals for i in e), *p["dobs"]],
-                      outputs=[output]))
+    tasks.append(task_def(step, [p["problem"], ids["state"], *(i for e in evals for i in e), *p["dobs"]], [output]))
     g.submit(tasks)
 
 
 class Campaign:
     """Client side: blobs (each sent once, by content), members and the vote."""
 
-    def __init__(self, graph):
-        self.g = graph
+    def __init__(self, graph, store=None):
+        """store: a directory every task can read (see the module), or None: the data go through the graph."""
+        self.g, self.store = graph, store
         self._blobs = {}
         self.members = {}  # name -> result id; after a selection: the elite, best first, as "elite<round>-<rank>"
         self.rounds = 0    # selections and renewals
@@ -306,7 +349,17 @@ class Campaign:
     def blob(self, data):
         h = hashlib.sha1(data).hexdigest()
         if h not in self._blobs:
-            self._blobs[h] = self.g.create({h: data})[h]
+            if self.store is None:
+                self._blobs[h] = self.g.create({h: data})[h]
+            else:
+                fn = os.path.join(os.path.abspath(self.store), h)
+                if not os.path.exists(fn):
+                    os.makedirs(self.store, exist_ok=True)
+                    tmp = f"{fn}.{os.getpid()}.tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(data)
+                    os.replace(tmp, fn)
+                self._blobs[h] = STORE + fn
         return self._blobs[h]
 
     def _mesh(self, pb):
@@ -357,7 +410,7 @@ class Campaign:
         per station and component, e.g. the stations held out of the inversions; None: all)."""
         payload, deps = self._scored("vote", pb, weights)
         out = self.g.reserve(["vote"])["vote"]
-        self.g.submit([dict(payload=payload, deps=deps, outputs=[out])])
+        self.g.submit([task_def(payload, deps, [out])])
         return out
 
     def add_selection(self, pb, niter, fraction=0.5, weights=None):
@@ -370,8 +423,7 @@ class Campaign:
         names = [f"elite{self.rounds}-{i}" for i in range(elite_size(fraction, len(self.members)))]
         payload, deps = self._scored("select", pb, weights, fraction=fraction, niter=niter)
         outs = self.g.reserve(["selection", *names])
-        deps = list(dict.fromkeys([*deps, *self.problems]))
-        self.g.submit([dict(payload=payload, deps=deps, outputs=[outs["selection"], *(outs[n] for n in names)])])
+        self.g.submit([task_def(payload, [*deps, *self.problems], [outs["selection"], *(outs[n] for n in names)])])
         self.members = {n: outs[n] for n in names}
         return outs["selection"]
 
@@ -386,7 +438,7 @@ class Campaign:
         results = list(self.members.values())
         outs = self.g.reserve(names)
         payload = dict(version=VERSION, kind="renew", results=results, names=names, opts=opts or {}, spread=spread, seed=seed)
-        self.g.submit([dict(payload=payload, deps=[*results, *self.problems], outputs=[outs[k] for k in names])])
+        self.g.submit([task_def(payload, [*results, *self.problems], [outs[k] for k in names])])
         self.members.update(outs)
         return names
 
@@ -399,7 +451,7 @@ class Campaign:
         payload = dict(version=VERSION, kind="query", results=results,
                        inputs=inputs, weights=None if weights is None else np.asarray(weights).tolist())
         out = self.g.reserve(["query"])["query"]
-        self.g.submit([dict(payload=payload, deps=results, outputs=[out])])
+        self.g.submit([task_def(payload, results, [out])])
         return out
 
     def result(self, name):

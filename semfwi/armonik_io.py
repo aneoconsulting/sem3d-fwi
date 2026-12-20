@@ -24,12 +24,18 @@ class InvalidPayload(ValueError):
     pass
 
 
+def _bare(info):
+    info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+    return info
+
+
 def pack(d, files):
-    """Uncompressed tar of the given files of directory d, under their own names."""
+    """Uncompressed tar of the given files of directory d, under their own names; without dates or owners, so that
+    the same files give the same bytes (the campaigns send a content once)."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for fn in files:
-            tar.add(os.path.join(d, fn), arcname=fn)
+            tar.add(os.path.join(d, fn), arcname=fn, filter=_bare)
     return buf.getvalue()
 
 

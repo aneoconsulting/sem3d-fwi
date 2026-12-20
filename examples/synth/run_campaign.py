@@ -10,7 +10,7 @@ weight in the inversions; the vote scores each member by the misfit of its last 
 --elite: after --niter iterations, the best fraction of the members (misfit of the inversions) go on for --more
 others, the vote bears on them. --renew: as many new members, drawn around the elite (Campaign.add_renewal), run for
 --niter + --more iterations and join the vote. --query: query by committee, on which of the sources left out of --nsources the
-members disagree most. With --graph armonik: ARMONIK_ENDPOINT, ARMONIK_PARTITION, and the semfwi worker image.
+members disagree most. --store DIR: the data that do not change as files of a directory every worker reads. With --graph armonik: ARMONIK_ENDPOINT, ARMONIK_PARTITION, and the semfwi worker image.
 """
 import argparse
 import dataclasses
@@ -42,6 +42,8 @@ def main():
                     help="campaign: N other steps or directions tried with each iteration (semfwi.linesearch)")
     ap.add_argument("--renew", type=int, default=0)
     ap.add_argument("--query", action="store_true")
+    ap.add_argument("--store", metavar="DIR", help="mesh, problem, inputs and data as files of DIR, read by every worker "
+                    "(a shared file system), instead of data of the graph (semfwi.campaign)")
     args = ap.parse_args()
 
     cfg = make_config(args.workdir)
@@ -64,7 +66,7 @@ def main():
     else:
         g = campaign.LocalGraph(os.path.join(cfg.workdir, "scratch"), workers=cfg.workers)
     try:
-        c = campaign.Campaign(g)
+        c = campaign.Campaign(g, args.store)
         for k in range(args.members):
             x0 = np.full(pb.size, (k - (args.members - 1) / 2) * args.spread)
             c.add_member(f"m{k}", pb, x0, dict(niter=args.niter, step0=args.step0, explore=args.explore))

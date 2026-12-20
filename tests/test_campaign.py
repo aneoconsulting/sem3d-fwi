@@ -74,7 +74,7 @@ class Toy:
 
 def toy_eval(ctx):
     p = ctx.payload
-    pb = pickle.loads(ctx.get(p["problem"]))
+    pb = campaign.problem_of(ctx, p["problem"])
     x = armonik_io.decode_array(ctx.get(p["x"]))
     try:
         r = pb.source(x, p["source"])
@@ -88,9 +88,9 @@ def toy_eval(ctx):
 KINDS = dict(campaign.KINDS, eval=toy_eval)
 
 
-def run_graph(tmp_path, pbs, x0s, opts, heldout=None):
+def run_graph(tmp_path, pbs, x0s, opts, heldout=None, store=None):
     g = campaign.LocalGraph(str(tmp_path / "scratch"), workers=3, kinds=KINDS)
-    c = campaign.Campaign(g)
+    c = campaign.Campaign(g, store)
     for k, (pb, x0) in enumerate(zip(pbs, x0s)):
         c.add_member(f"m{k}", pb, x0, opts)
     vote = c.add_vote(pbs[0], heldout)
@@ -116,6 +116,27 @@ def test_graph_matches_invert(tmp_path, fail):
     assert r["status"] == "failed" and any(h["trials"] > 6 for h in hist)
     assert any("non-physical" in s for s in r["log"])
     assert any("toy simulation diverged" in s for s in r["log"]) == (fail is not None)
+
+
+def test_store(tmp_path):
+    """With a store, the mesh, problem, inputs and data are files named by their content, read by the tasks without
+    being dependencies; the inversions and the vote are those without it."""
+    pb = Toy(str(tmp_path / "w"))
+    opts = dict(niter=3, m=5, step0=0.5)
+    x0s = [np.zeros(pb.n), np.full(pb.n, 0.5)]
+    ref, gref, vref = run_graph(tmp_path / "a", [pb, pb], x0s, opts)
+    store = tmp_path / "store"
+    c, g, vote = run_graph(tmp_path / "b", [pb, pb], x0s, opts, store=str(store))
+    for name in ("m0", "m1"):
+        a, b = ref.result(name), c.result(name)
+        assert [h["J"] for h in a["history"]] == [h["J"] for h in b["history"]] and np.array_equal(a["x"], b["x"])
+    assert json.loads(g.get(vote)) == json.loads(gref.get(vref))
+    base = c._base("m0", pb)
+    files = [base["problem"], base["mesh"], *base["inputs"], *base["dobs"]]
+    assert all(f.startswith(campaign.STORE) and os.path.isfile(f[len(campaign.STORE):]) for f in files)
+    assert len(os.listdir(store)) == len(set(files))
+    t = campaign.task_def({}, [*files, "x#1"], ["out#2"])
+    assert t["deps"] == ["x#1"]
 
 
 def test_vote_ranks_members(tmp_path):
