@@ -16,7 +16,9 @@ Task kinds (payload["kind"]):
          others stop. Outputs: JSON (scores, ranking, elite, elite_mean = mean score of the best fraction), then
          the result of each elite member, best first (given to its next step).
   renew : new members, started from models drawn around the mean of given members (the elite) with their
-         spread, as the next generation of the cross-entropy method. Outputs: the result of each.
+         spread, as the next generation of the cross-entropy method. Outputs: the result of each. A member whose
+         starting model fails ends there (status failed, no traces): the votes and selections rank it last, the
+         renewals and queries leave it out.
   query : query by committee, after the members: forward simulations of the candidate sources on the last
          model of each member, then the disagree task (takes over the output).
   disagree : the spread of the members' traces for each candidate source. Output: JSON (disagreement and
@@ -130,17 +132,26 @@ def step_task(ctx):
     submit_evaluation(ctx, p, st, x, ctx.outputs[0])
 
 
+def evaluated(results):
+    """The results of the members that have traces: not those whose starting model failed."""
+    return [r for r in results if r["u"] is not None]
+
+
 def member_scores(ctx, p):
-    """Results and scores of the members, by member name: misfit of their last traces on the data of the payload."""
+    """Results and scores of the members, by member name: misfit of their last traces on the data of the payload;
+    the ranking, lowest first, then the members whose starting model failed (no traces, no score)."""
     pb = load_problem(ctx, p)
     w = None if p["weights"] is None else np.asarray(p["weights"])
     results = {r["member"]: r for r in (pickle.loads(ctx.get(rid)) for rid in p["results"])}
-    return results, {n: float(misfit.cost(r["u"], pb.dobs, pb.cfg.dt, w, pb.cfg.misfit_quantity)) for n, r in results.items()}
+    scores = {r["member"]: float(misfit.cost(r["u"], pb.dobs, pb.cfg.dt, w, pb.cfg.misfit_quantity))
+              for r in evaluated(results.values())}
+    failed = [n for n in results if n not in scores]
+    return results, scores, sorted(scores, key=scores.get) + failed, failed
 
 
 def vote_task(ctx):
-    _, scores = member_scores(ctx, ctx.payload)
-    ctx.send({ctx.outputs[0]: json.dumps(dict(scores=scores, ranking=sorted(scores, key=scores.get))).encode()})
+    _, scores, ranking, failed = member_scores(ctx, ctx.payload)
+    ctx.send({ctx.outputs[0]: json.dumps(dict(scores=scores, ranking=ranking, failed=failed)).encode()})
 
 
 def elite_size(fraction, n):
@@ -154,15 +165,17 @@ def elite_mean(scores, fraction):
     Rockafellar & Uryasev 2000 is the mean of the worst losses, here the best scores."""
     v = np.sort(np.asarray(scores, float))
     m = np.clip(fraction * len(v) - np.arange(len(v)), 0., 1.)
-    return float(m @ v / m.sum())
+    k = m > 0  # an infinite score outside the fraction (a failed member) does not count
+    return float(m[k] @ v[k] / m.sum())
 
 
 def select_task(ctx):
     p = ctx.payload
-    results, scores = member_scores(ctx, p)
-    ranking = sorted(scores, key=scores.get)
+    results, scores, ranking, failed = member_scores(ctx, p)
     elite = ranking[:len(ctx.outputs) - 1]
-    summary = dict(scores=scores, ranking=ranking, elite=elite, elite_mean=elite_mean(list(scores.values()), p["fraction"]))
+    # a member whose starting model failed counts as the worst score
+    summary = dict(scores=scores, ranking=ranking, elite=elite, failed=failed,
+                   elite_mean=elite_mean([*scores.values(), *[np.inf] * len(failed)], p["fraction"]))
     ctx.send({ctx.outputs[0]: json.dumps(summary).encode()})
     for name, out in zip(elite, ctx.outputs[1:]):
         base = results[name]["base"]
@@ -184,7 +197,8 @@ def draw_models(v, n, spread, rng):
 
 def renew_task(ctx):
     p = ctx.payload
-    results = [pickle.loads(ctx.get(rid)) for rid in p["results"]]
+    results = evaluated(pickle.loads(ctx.get(rid)) for rid in p["results"])
+    assert results, "no member to draw from: the starting model of every one failed"
     pbs = [pickle.loads(ctx.get(r["base"]["problem"])) for r in results]
     v = [pb.unknowns(r["x"]) for pb, r in zip(pbs, results)]
     assert len({len(a) for a in v}) == 1, "members with different unknowns cannot be averaged"
@@ -205,7 +219,7 @@ def query_task(ctx):
     p = ctx.payload
     evals, tasks = [], []
     nsrc = len(p["inputs"])
-    results = [pickle.loads(ctx.get(rid)) for rid in p["results"]]
+    results = evaluated(pickle.loads(ctx.get(rid)) for rid in p["results"])
     for r in results:
         name, base = r["member"], r["base"]
         x = ctx.create({"x": armonik_io.encode_array(r["x"])})["x"]

@@ -245,6 +245,38 @@ def test_renewal_from_the_elite(tmp_path):
     assert len({pickle.loads(g.get(second[n]))["history"][0]["J"] for n in names}) == 3
 
 
+def test_failed_start_ends_the_member(tmp_path):
+    """A member whose starting model fails (toy simulation above 1) ends there, status failed, without traces; the
+    campaign goes on: the vote and the selection rank it last, the renewal and the query leave it out."""
+    pb = Toy(str(tmp_path / "w"), fail=1.)
+    g = campaign.LocalGraph(str(tmp_path / "scratch"), workers=3, kinds=KINDS)
+    c = campaign.Campaign(g)
+    opts = dict(niter=2, m=5, step0=0.5)
+    for k, a in enumerate((0., 0.5, 1.2)):
+        c.add_member(f"m{k}", pb, np.full(pb.n, a), opts)
+    first = dict(c.members)
+    vote = c.add_vote(pb)
+    names = c.add_renewal(2, opts, spread=1., seed=0)
+    renewed = {n: c.members[n] for n in names}
+    q = c.add_query(pb)
+    s = c.add_selection(pb, 1, 0.5)
+    g.wait([*first.values(), *renewed.values(), *c.members.values(), vote, q, s])
+    r = pickle.loads(g.get(first["m2"]))
+    assert r["status"] == "failed" and r["u"] is None and not r["history"]
+    assert any("starting model failed" in m and "toy simulation diverged" in m for m in r["log"])
+    v = json.loads(g.get(vote))
+    assert v["failed"] == ["m2"] and set(v["scores"]) == {"m0", "m1"} and v["ranking"][-1] == "m2"
+    assert json.loads(g.get(q))["members"] == ["m0", "m1", *names]
+    ends = np.stack([pickle.loads(g.get(first[n]))["x"] for n in ("m0", "m1")])
+    for n in names:  # drawn on the line through the ends of the two members that have traces
+        x0 = pickle.loads(g.get(renewed[n]))["xs"][0] - ends.mean(axis=0)
+        d = ends[0] - ends[1]
+        assert np.allclose(x0, (x0 @ d) / (d @ d) * d)
+    s = json.loads(g.get(s))
+    assert s["ranking"][-1] == "m2" and "m2" not in s["elite"] and len(s["elite"]) == 3
+    assert np.isfinite(s["elite_mean"])
+
+
 @pytest.mark.parametrize("fail", [None, 0.8])
 def test_explored_directions(tmp_path, fail):
     """explore: each iteration keeps the lowest J of the trial and of the models explored with it, its model and its

@@ -153,8 +153,10 @@ def advance(pb, st, outcome, extra=()):
     the models of st["extra"], if any."""
     st["pick"] = None
     if st["phase"] == "start":
-        if isinstance(outcome, str):
-            raise RuntimeError(f"evaluation of the starting model failed: {outcome}")
+        if isinstance(outcome, str):  # the inversion ends there: no J, no traces (e.g. a renewed member)
+            st["phase"] = "failed"
+            st.setdefault("log", []).append(f"evaluation of the starting model failed: {outcome}")
+            return st, None
         st["J"], st["g"] = float(outcome[0]), outcome[1]
         _record(st, 0., 0)
         return _new_iteration(pb, st)
